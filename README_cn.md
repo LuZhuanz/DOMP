@@ -142,8 +142,10 @@ uv run --with-editable . mjgpt-train train dataset/2018 \
 训练完成后，`--output-dir` 下会生成：
 
 - `vocab.json` — 词表（建议显式指定）
-- `checkpoint-last/` — 最新 checkpoint（包含 `model.pt`、`optimizer.pt` 等）
-- 训练日志会打印在终端，后续版本可能会写入 `train.log.jsonl`
+- `model.pt`、`model_config.json` — 最终模型权重和配置
+- `optimizer.pt`、`train_state.json` — 优化器和训练状态
+- `train.log.jsonl` — loss、准确率、速度及验证指标
+- `checkpoints/step_<步数>_*` — 设置 `--save-every` 时保存的周期 checkpoint
 
 ### 5. 简要总结
 
@@ -155,10 +157,33 @@ uv run --with-editable . mjgpt-train train dataset/2018 \
 
 PyTorch 固定为 `torch==2.7.1+cu126`，通过 PyTorch CUDA 12.6 索引安装。
 
-## v0 说明
+## 续训与采样
+
+续训及跨年份打乱采样参见 [续训与断点恢复](docs/resume_training.md)，支持 `mjgpt-train prepare` 在更新模型前检查 checkpoint 和实际采样。
+
+## 推理与自我对局
+
+强化学习下一阶段见 [强化学习训练设计 v1](docs/rl_training_design.md)，包括 PPO、价值头、对手池、轨迹与独立评测。目前仅完成设计。
+
+支持四人立直麻将自我对局、随机/牌效基线及不同 checkpoint 对战，并保存完整牌谱、模型候选动作与概率、比赛统计和中文离线 HTML 牌桌回放。
+
+```bash
+uv sync --extra inference
+uv run --extra inference mjgpt-infer selfplay \
+  --run-dir out/train/base_all_years --step 280000 \
+  --output-dir out/inference/selfplay-280000
+```
+
+打开输出目录中的 `index.html` 查看结果。默认半庄；最终训练输出省略 `--step`。完整命令及结果格式见 [推理与回放文档](docs/inference.md)。
+
+## v0 转换器说明
 
 - 转换器仅使用可见信息。
 - 座位标签相对于当前行动玩家。
 - 字牌归一化为 `1z..7z`；红宝牌保留。
 - v0 中荣和合法性基于牌型判断；役种和振听尚未完全强制执行。
 - CLI 逐个处理文件，并在文件之间清除规则缓存，以保持内存占用稳定。
+
+### 本地强化学习系统
+
+GRP 奖励预测、PPO、自我对局采样与恢复评测：[操作与验证说明](docs/rl_local.md)。本地构建不自动启动训练。

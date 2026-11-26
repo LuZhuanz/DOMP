@@ -142,8 +142,11 @@ uv run --with-editable . mjgpt-train train dataset/2018 \
 After training, `--output-dir` contains:
 
 - `vocab.json` — vocabulary (explicitly passing `--vocab` is recommended)
-- `checkpoint-last/` — latest checkpoint (`model.pt`, `optimizer.pt`, etc.)
-- Training logs are printed to stdout; future versions may write `train.log.jsonl`
+- `model.pt`, `model_config.json` — final model weights and configuration
+- `optimizer.pt`, `train_state.json` — optimizer and training state
+- `train.log.jsonl` — training and validation metrics
+- `checkpoints/step_<step>_*` — periodic checkpoints when `--save-every` is set
+- Training progress is also printed to stdout.
 
 ### 5. Quick Summary
 
@@ -155,6 +158,25 @@ After training, `--output-dir` contains:
 
 PyTorch is pinned to `torch==2.7.1+cu126` through the PyTorch CUDA 12.6 index.
 
+## Resuming training and sampling
+
+For resumable training, balanced yearly file shuffling, and a forward-only `mjgpt-train prepare` check, see [the resume guide](docs/resume_training.md).
+
+## Inference and self-play
+
+The next-stage PPO, value-head, opponent-pool, trajectory, and evaluation proposal is in [the RL training design](docs/rl_training_design.md). It is a design document; RL training is not implemented or running.
+
+Install the inference extra, run four-player riichi self-play, and open the generated `index.html` for offline table replays, action probabilities, scores, and match statistics.
+
+```bash
+uv sync --extra inference
+uv run --extra inference mjgpt-infer selfplay \
+  --run-dir out/train/base_all_years --step 280000 \
+  --output-dir out/inference/selfplay-280000
+```
+
+The default mode is a Tenhou-rule hanchan with red fives. Omit `--step` for final training outputs. `compare` supports random/heuristic baselines and other checkpoints, with four seat rotations per seed. See [the inference guide](docs/inference.md) for commands and saved data formats.
+
 ## v0 Notes
 
 - The converter uses visible information only.
@@ -162,3 +184,7 @@ PyTorch is pinned to `torch==2.7.1+cu126` through the PyTorch CUDA 12.6 index.
 - Honor tiles are normalized to `1z..7z`; red fives are preserved.
 - Agari legality is shape-based in v0; yaku and furiten are not fully enforced yet.
 - The CLI processes files one by one and clears rule caches between files to keep memory bounded.
+
+### 本地强化学习系统
+
+GRP 奖励预测、PPO、自我对局采样与恢复评测：[操作与验证说明](docs/rl_local.md)。本地构建不自动启动训练。

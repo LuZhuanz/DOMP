@@ -5,7 +5,7 @@ from pathlib import Path
 
 from .dataset import iter_policy_samples
 from .tokenizer import RAW_SCORE_MODE, SCORE_BUCKET_MODE, build_fixed_vocab, build_vocab
-from .train import TrainConfig, train
+from .train import TrainConfig, prepare_training, train
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -39,7 +39,7 @@ def main(argv: list[str] | None = None) -> None:
     train_p.add_argument("--max-length", type=int, default=512)
     train_p.add_argument("--batch-size", type=int, default=4)
     train_p.add_argument("--max-steps", type=int, default=20)
-    train_p.add_argument("--lr", type=float, default=3e-4)
+    train_p.add_argument("--lr", type=float, default=None, help="Fresh run: 3e-4; resume: inherit optimizer LR")
     train_p.add_argument("--weight-decay", type=float, default=0.1)
     train_p.add_argument("--grad-clip", type=float, default=1.0)
     train_p.add_argument("--num-workers", type=int, default=0)
@@ -49,6 +49,8 @@ def main(argv: list[str] | None = None) -> None:
     train_p.add_argument("--limit-files", type=int, default=None)
     train_p.add_argument("--limit-records", type=int, default=None)
     train_p.add_argument("--shuffle-files", action="store_true")
+    train_p.add_argument("--balance-years", action="store_true", help="Interleave shuffled yearly file lists without replacement")
+    train_p.add_argument("--shuffle-buffer-size", type=int, default=0, help="Shuffle decision chunks of this size (mjson)")
     train_p.add_argument("--no-strict", dest="strict", action="store_false")
     train_p.add_argument("--val-input", type=Path, nargs="*", default=None)
     train_p.add_argument("--val-manifest", type=Path, default=None)
@@ -56,7 +58,12 @@ def main(argv: list[str] | None = None) -> None:
     train_p.add_argument("--val-batches", type=int, default=20)
     train_p.add_argument("--eval-every", type=int, default=0)
     train_p.add_argument("--save-every", type=int, default=0, help="Save a checkpoint every N steps (0=disable)")
-    train_p.add_argument("--resume", action="store_true", help="Resume from latest checkpoint in output-dir")
+    resume_group = train_p.add_mutually_exclusive_group()
+    resume_group.add_argument("--resume", action="store_true", help="Resume from highest complete checkpoint in output-dir")
+    resume_group.add_argument("--resume-from", type=Path, help="Source model.pt, step_N_model.pt or run directory")
+    train_p.add_argument("--reset-data-stream", action="store_true", help="Start a new sampling stage; required for legacy checkpoints")
+    sub.add_parser("prepare", parents=[train_p], add_help=False,
+                   help="Check checkpoint and sample inputs with forward passes only; no optimizer updates")
 
     args = parser.parse_args(argv)
     if args.cmd == "build-vocab":
@@ -80,8 +87,7 @@ def main(argv: list[str] | None = None) -> None:
         print(f"wrote {len(vocab.id_to_token)} tokens to {args.out}")
         return
 
-    result = train(
-        TrainConfig(
+    config = TrainConfig(
             inputs=args.input,
             data_format=args.data_format,
             output_dir=args.output_dir,
@@ -101,6 +107,8 @@ def main(argv: list[str] | None = None) -> None:
             limit_records=args.limit_records,
             strict=args.strict,
             shuffle_files=args.shuffle_files,
+            balance_years=args.balance_years,
+            shuffle_buffer_size=args.shuffle_buffer_size,
             val_inputs=args.val_input,
             val_manifest=args.val_manifest,
             val_ratio=args.val_ratio,
@@ -108,8 +116,15 @@ def main(argv: list[str] | None = None) -> None:
             eval_every=args.eval_every,
             save_every=args.save_every,
             resume=args.resume,
+            resume_from=args.resume_from,
+            reset_data_stream=args.reset_data_stream,
         )
-    )
+    if args.cmd == "prepare":
+        report = prepare_training(config)
+        print(f"prepared step {report['start_step']} -> {report['target_step']}; "
+              f"optimizer_updates=0; report={config.output_dir / 'preflight.json'}")
+        return
+    result = train(config)
     print(
         f"trained {result.steps} steps on {result.samples} samples; "
         f"final_loss={result.final_loss}; output_dir={result.output_dir}"

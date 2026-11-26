@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Sequence
 
 try:
@@ -20,6 +20,8 @@ class PolicyBatch:
     action_mask: "torch.BoolTensor"
     labels: "torch.LongTensor"
     decision_types: list[str]
+    stream_cursors: dict[int, dict] = field(default_factory=dict)
+    sources: list[str | None] = field(default_factory=list)
 
 
 class PolicyCollator:
@@ -51,6 +53,7 @@ class PolicyCollator:
         action_mask = torch.zeros((batch_size, max_actions), dtype=torch.bool)
         labels = torch.empty(batch_size, dtype=torch.long)
         decision_types: list[str] = []
+        stream_cursors: dict[int, dict] = {}
 
         for row, sample in enumerate(samples):
             seq_len = len(sample.input_ids)
@@ -64,6 +67,8 @@ class PolicyCollator:
             action_mask[row, :action_count] = True
             labels[row] = sample.label
             decision_types.append(sample.decision_type)
+            if sample.stream_cursor is not None:
+                stream_cursors[sample.stream_cursor["worker_id"]] = sample.stream_cursor
 
         return PolicyBatch(
             input_ids=input_ids,
@@ -73,4 +78,6 @@ class PolicyCollator:
             action_mask=action_mask,
             labels=labels,
             decision_types=decision_types,
+            stream_cursors=stream_cursors,
+            sources=[sample.source for sample in samples],
         )

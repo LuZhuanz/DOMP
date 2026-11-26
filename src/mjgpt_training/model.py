@@ -167,6 +167,16 @@ if torch is not None:
             action_mask: torch.BoolTensor,
             labels: torch.LongTensor | None = None,
         ) -> PolicyModelOutput:
+            h_state, h_actions = self.encode_policy_features(
+                input_ids, attention_mask, choice_positions, action_positions)
+            logits = self.score_actions(h_state, h_actions, action_mask)
+
+            loss = None
+            if labels is not None:
+                loss = F.cross_entropy(logits, labels)
+            return PolicyModelOutput(logits=logits, loss=loss)
+
+        def encode_policy_features(self, input_ids, attention_mask, choice_positions, action_positions):
             batch, seq_len = input_ids.shape
             if seq_len > self.config.max_position_embeddings:
                 raise ValueError("input sequence exceeds max_position_embeddings")
@@ -180,15 +190,15 @@ if torch is not None:
             safe_action_positions = action_positions.clamp_min(0)
             gather_index = safe_action_positions.unsqueeze(-1).expand(-1, -1, hidden.shape[-1])
             h_actions = hidden.gather(dim=1, index=gather_index)
+            return h_state, h_actions
+
+        def score_actions(self, h_state, h_actions, action_mask):
             h_state_expanded = h_state.unsqueeze(1).expand_as(h_actions)
             features = torch.cat([h_state_expanded, h_actions, h_state_expanded * h_actions], dim=-1)
             logits = self.scorer(features).squeeze(-1)
             logits = logits.masked_fill(~action_mask, torch.finfo(logits.dtype).min)
 
-            loss = None
-            if labels is not None:
-                loss = F.cross_entropy(logits, labels)
-            return PolicyModelOutput(logits=logits, loss=loss)
+            return logits
 
 else:
 

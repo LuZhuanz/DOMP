@@ -8,6 +8,9 @@ dependencies = [
     "numpy",
 ]
 
+[project.optional-dependencies]
+inference = ["riichienv==0.4.10"]
+
 [build-system]
 requires = ["setuptools>=69"]
 build-backend = "setuptools.build_meta"
@@ -18,6 +21,11 @@ where = ["src"]
 [project.scripts]
 mjgpt-convert = "mjgpt_converter.cli:main"
 mjgpt-train = "mjgpt_training.cli:main"
+mjgpt-infer = "mjgpt_inference.cli:main"
+mjgpt-rl = "mjgpt_rl.cli:main"
+
+[tool.setuptools.package-data]
+mjgpt_inference = ["*.html"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

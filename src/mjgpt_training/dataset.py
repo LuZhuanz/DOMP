@@ -3,6 +3,7 @@ from __future__ import annotations
 import gzip
 import json
 import random
+from dataclasses import replace
 from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
 
@@ -67,6 +68,7 @@ def _collect_mjson_files(
     limit_files: int | None = None,
     shuffle_files: bool = False,
     seed: int = 0,
+    balance_years: bool = False,
 ) -> list[Path]:
     if limit_files is not None and limit_files < 1:
         raise ValueError("limit_files must be positive")
@@ -74,12 +76,58 @@ def _collect_mjson_files(
     for root in roots:
         files.extend(iter_mjson_files(root))
     files = sorted(dict.fromkeys(files))
-    if shuffle_files:
-        rng = random.Random(seed)
-        rng.shuffle(files)
+    files = order_files(files, shuffle_files=shuffle_files, balance_years=balance_years, seed=seed)
     if limit_files is not None:
         files = files[:limit_files]
     return files
+
+
+def order_files(files: Sequence[Path], *, shuffle_files: bool, balance_years: bool = False, seed: int) -> list[Path]:
+    files = list(files)
+    rng = random.Random(seed)
+    if balance_years:
+        if not shuffle_files:
+            raise ValueError("balance_years requires shuffle_files")
+        groups: dict[str, list[Path]] = {}
+        for path in files:
+            year = next((s for s in reversed(path.parts[:-1]) if len(s) == 4 and s.isdigit()), path.parent.name)
+            groups.setdefault(year, []).append(path)
+        for group in groups.values():
+            rng.shuffle(group)
+        ordered = []
+        while groups:
+            years = sorted(groups)
+            rng.shuffle(years)
+            for year in years:
+                ordered.append(groups[year].pop())
+                if not groups[year]:
+                    del groups[year]
+        return ordered
+    if shuffle_files:
+        rng.shuffle(files)
+    return files
+
+
+def read_policy_file(path: Path, *, strict: bool) -> list[PolicySample]:
+    report = ConvertReport()
+    try:
+        records = convert_file(path, read_events(path), report)
+        if strict and report.errors:
+            raise RuntimeError(f"{path}: conversion reported error: {report.errors[0]!r}")
+        samples = []
+        for record in records:
+            try:
+                samples.append(build_policy_sample(record))
+            except SampleFormatError:
+                if strict:
+                    raise
+        return samples
+    except Exception:
+        if strict:
+            raise
+        return []
+    finally:
+        clear_agari_caches()
 
 
 def _iter_mjson_policy_samples_from_files(
@@ -122,14 +170,37 @@ def _iter_mjson_policy_samples_from_files(
 class JsonlPolicyDataset(IterableDataset):
     """IterableDataset for converter JSONL records."""
 
-    def __init__(self, paths: Sequence[Path], *, vocab: MahjongVocab, limit_records: int | None = None) -> None:
+    def __init__(self, paths: Sequence[Path], *, vocab: MahjongVocab, limit_records: int | None = None,
+                 resume_cursors: dict[int, dict] | None = None, next_worker: int = 0, repeat: bool = False) -> None:
         self.paths = list(paths)
         self.vocab = vocab
         self.limit_records = limit_records
+        self.resume_cursors = resume_cursors or {}
+        self.next_worker = next_worker
+        self.repeat = repeat
 
     def __iter__(self) -> Iterator[TokenizedSample]:
-        for sample in iter_jsonl_policy_samples(self.paths, limit_records=self.limit_records):
-            yield encode_sample(sample, self.vocab)
+        worker = get_worker_info()
+        workers = worker.num_workers if worker else 1
+        worker_id = (worker.id + self.next_worker) % workers if worker else 0
+        paths = self.paths[worker_id::workers]
+        if not paths:
+            return
+        cursor = self.resume_cursors.get(worker_id, {})
+        epoch, offset = cursor.get("epoch", 0), cursor.get("index", 0)
+        while True:
+            seen = 0
+            for index, sample in enumerate(iter_jsonl_policy_samples(paths, limit_records=self.limit_records)):
+                seen += 1
+                if index < offset:
+                    continue
+                position = {"worker_id": worker_id, "epoch": epoch, "index": index + 1}
+                yield replace(encode_sample(sample, self.vocab), stream_cursor=position)
+            if not self.repeat:
+                return
+            if not seen:
+                raise RuntimeError('no usable JSONL samples in this worker')
+            epoch, offset = epoch + 1, 0
 
 
 class MjsonStreamingPolicyDataset(IterableDataset):
@@ -145,6 +216,12 @@ class MjsonStreamingPolicyDataset(IterableDataset):
         strict: bool = True,
         shuffle_files: bool = False,
         seed: int = 0,
+        balance_years: bool = False,
+        shuffle_buffer_size: int = 0,
+        files: Sequence[Path] | None = None,
+        resume_cursors: dict[int, dict] | None = None,
+        next_worker: int = 0,
+        repeat: bool = False,
     ) -> None:
         self.roots = list(roots)
         self.vocab = vocab
@@ -153,23 +230,65 @@ class MjsonStreamingPolicyDataset(IterableDataset):
         self.strict = strict
         self.shuffle_files = shuffle_files
         self.seed = seed
+        self.balance_years = balance_years
+        self.shuffle_buffer_size = shuffle_buffer_size
+        self.files = list(files) if files is not None else None
+        self.resume_cursors = resume_cursors or {}
+        self.next_worker = next_worker
+        self.repeat = repeat
 
     def __iter__(self) -> Iterator[TokenizedSample]:
-        files = _collect_mjson_files(
-            self.roots,
-            limit_files=self.limit_files,
-            shuffle_files=self.shuffle_files,
-            seed=self.seed,
-        )
         worker = get_worker_info()
-        if worker is not None:
-            files = files[worker.id :: worker.num_workers]
-        for sample in _iter_mjson_policy_samples_from_files(
-            files,
-            limit_records=self.limit_records,
-            strict=self.strict,
-        ):
-            yield encode_sample(sample, self.vocab)
+        workers = worker.num_workers if worker else 1
+        worker_id = (worker.id + self.next_worker) % workers if worker else 0
+        cursor = self.resume_cursors.get(worker_id, {})
+        epoch = cursor.get("epoch", 0)
+        files = self.files if self.files is not None else _collect_mjson_files(self.roots, limit_files=self.limit_files)
+        while True:
+            ordered = order_files(files, shuffle_files=self.shuffle_files, balance_years=self.balance_years,
+                                  seed=self.seed + epoch)[worker_id::workers]
+            if not ordered:
+                return
+            start_file, start_record = cursor.get("file", 0), cursor.get("record", 0)
+            offset = cursor.get("offset", 0)
+            emitted = cursor.get("emitted", 0)
+            file_index, record_index = start_file, start_record
+            cached_file, cached_samples = -1, []
+            yielded = False
+            # Each chunk has an independent permutation; restoring needs only the current chunk.
+            while file_index < len(ordered):
+                chunk_start = (file_index, record_index)
+                chunk: list[PolicySample] = []
+                chunk_size = max(1, self.shuffle_buffer_size)
+                while len(chunk) < chunk_size and file_index < len(ordered):
+                    if cached_file != file_index:
+                        cached_samples = read_policy_file(ordered[file_index], strict=self.strict)
+                        cached_file = file_index
+                    take = min(chunk_size - len(chunk), len(cached_samples) - record_index)
+                    chunk.extend(cached_samples[record_index:record_index + take])
+                    record_index += take
+                    if record_index == len(cached_samples):
+                        file_index, record_index = file_index + 1, 0
+                if self.shuffle_buffer_size:
+                    random.Random(f"{self.seed}:{epoch}:{worker_id}:{chunk_start}").shuffle(chunk)
+                for index in range(offset, len(chunk)):
+                    yielded = True
+                    emitted += 1
+                    if index + 1 == len(chunk):
+                        position = {"file": file_index, "record": record_index, "offset": 0}
+                    else:
+                        position = {"file": chunk_start[0], "record": chunk_start[1], "offset": index + 1}
+                    position.update(worker_id=worker_id, epoch=epoch, emitted=emitted)
+                    yield replace(encode_sample(chunk[index], self.vocab), stream_cursor=position)
+                    if self.limit_records is not None and emitted >= self.limit_records:
+                        return
+                offset = 0
+            if not self.repeat:
+                return
+            if not yielded and start_file == 0 and start_record == 0:
+                raise RuntimeError('no usable mjson samples in this worker')
+            epoch += 1
+            cursor = {}
 
 
 def iter_policy_samples(

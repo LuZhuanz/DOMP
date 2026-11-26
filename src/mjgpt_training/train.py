@@ -2,21 +2,24 @@ from __future__ import annotations
 
 import json
 import random
+import shutil
 import time
-from dataclasses import asdict, dataclass
+from collections import Counter
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Literal
 
 import torch
 from torch.utils.data import DataLoader
 
+from .checkpoint import Checkpoint, find_checkpoint, restore_rng, save_checkpoint
 from .collator import PolicyBatch, PolicyCollator
-from .dataset import JsonlPolicyDataset, MjsonStreamingPolicyDataset, _collect_mjson_files, iter_policy_samples
+from .dataset import JsonlPolicyDataset, MjsonStreamingPolicyDataset, _collect_mjson_files, iter_policy_samples, order_files
 from .model import MahjongPolicyModel, ModelConfig
 from .tokenizer import MahjongVocab, build_vocab
 
 
-DataFormat = Literal["jsonl", "mjson"]
+DataFormat = Literal['jsonl', 'mjson']
 
 
 @dataclass(frozen=True)
@@ -25,21 +28,23 @@ class TrainConfig:
     data_format: DataFormat
     output_dir: Path
     vocab_path: Path | None = None
-    model_size: str = "debug"
+    model_size: str = 'debug'
     max_length: int = 512
     batch_size: int = 4
     max_steps: int = 20
-    lr: float = 3e-4
+    lr: float | None = None
     weight_decay: float = 0.1
     grad_clip: float = 1.0
     num_workers: int = 0
-    device: str = "auto"
+    device: str = 'auto'
     seed: int = 42
     log_every: int = 1
     limit_files: int | None = None
     limit_records: int | None = None
     strict: bool = True
     shuffle_files: bool = False
+    balance_years: bool = False
+    shuffle_buffer_size: int = 0
     val_inputs: list[Path] | None = None
     val_manifest: Path | None = None
     val_ratio: float = 0.0
@@ -47,6 +52,8 @@ class TrainConfig:
     eval_every: int = 0
     save_every: int = 0
     resume: bool = False
+    resume_from: Path | None = None
+    reset_data_stream: bool = False
 
 
 @dataclass(frozen=True)
@@ -60,256 +67,269 @@ class TrainResult:
     output_dir: Path
 
 
-def train(config: TrainConfig) -> TrainResult:
-    """Run a minimal supervised policy training loop."""
-    if config.max_steps < 1:
-        raise ValueError("max_steps must be positive")
-    if config.batch_size < 1:
-        raise ValueError("batch_size must be positive")
-    if not (0.0 <= config.val_ratio < 1.0):
-        raise ValueError("val_ratio must be in [0, 1)")
-    if config.val_batches < 1:
-        raise ValueError("val_batches must be positive")
-    if config.eval_every < 0:
-        raise ValueError("eval_every must be non-negative")
-    if config.save_every < 0:
-        raise ValueError("save_every must be non-negative")
+@dataclass
+class TrainingSetup:
+    config: TrainConfig
+    checkpoint: Checkpoint | None
+    model_config: ModelConfig
+    model: MahjongPolicyModel
+    optimizer: torch.optim.Optimizer
+    loader: DataLoader
+    val_loader: DataLoader | None
+    stream: dict
+    steps: int
+    samples: int
 
+
+def _sampler_settings(config: TrainConfig) -> dict:
+    return {key: getattr(config, key) for key in (
+        'data_format', 'seed', 'batch_size', 'num_workers', 'shuffle_files', 'balance_years',
+        'shuffle_buffer_size', 'limit_files', 'limit_records', 'strict',
+    )}
+
+
+def _setup(config: TrainConfig) -> TrainingSetup:
+    if config.max_steps < 1 or config.batch_size < 1 or config.log_every < 1:
+        raise ValueError('max_steps, batch_size and log_every must be positive')
+    if config.num_workers < 0 or config.shuffle_buffer_size < 0:
+        raise ValueError('workers and shuffle buffer size must be nonnegative')
+    if not 0 <= config.val_ratio < 1 or config.val_batches < 1:
+        raise ValueError('invalid validation ratio or batch count')
+    if min(config.eval_every, config.save_every) < 0:
+        raise ValueError('eval_every and save_every must be nonnegative')
+    if config.balance_years and not config.shuffle_files:
+        raise ValueError('balance_years requires shuffle_files')
+    if config.data_format != 'mjson' and (config.balance_years or config.shuffle_buffer_size):
+        raise ValueError('year balancing and sample shuffling currently require mjson inputs')
+    if config.resume and config.resume_from:
+        raise ValueError('use either resume or resume_from')
+    checkpoint = find_checkpoint(config.resume_from or config.output_dir) if config.resume or config.resume_from else None
+    saved = checkpoint.state() if checkpoint else {}
+    if checkpoint and not saved.get('data_stream') and not config.reset_data_stream:
+        raise ValueError('legacy checkpoint has no data cursor/RNG; use --reset-data-stream to start a new sampling stage')
+    steps, samples = int(saved.get('steps', 0)), int(saved.get('samples', 0))
+    if config.max_steps <= steps:
+        raise ValueError(f'max_steps is a total step target and must exceed checkpoint step {steps}')
+    has_progress = (config.output_dir / 'train_state.json').exists() or (config.output_dir / 'train.log.jsonl').exists()
+    has_progress = has_progress or any((config.output_dir / 'checkpoints').glob('step_*_train_state.json'))
+    if has_progress and not config.resume:
+        raise FileExistsError('output directory already contains training progress; use --resume or a new directory')
+    if checkpoint:
+        model_config = ModelConfig(**json.loads(checkpoint.path('model_config.json').read_text()))
+        config = replace(config, max_length=model_config.max_position_embeddings,
+                         model_size=saved['train_config']['model_size'])
+        vocab = MahjongVocab.load(checkpoint.run_dir / 'vocab.json')
+        if config.vocab_path and MahjongVocab.load(config.vocab_path).to_dict() != vocab.to_dict():
+            raise ValueError('requested vocab differs from checkpoint vocab')
+        if len(vocab.id_to_token) != model_config.vocab_size:
+            raise ValueError('checkpoint model config and vocabulary differ')
+    else:
+        vocab = _load_or_build_vocab(config)
+        model_config = ModelConfig.preset(config.model_size, vocab_size=len(vocab.id_to_token),
+                                          max_position_embeddings=config.max_length)
     _set_seed(config.seed)
-    config.output_dir.mkdir(parents=True, exist_ok=True)
     device = _resolve_device(config.device)
-    vocab = _load_or_build_vocab(config)
-    vocab.save(config.output_dir / "vocab.json")
-
-    train_inputs, val_inputs = _resolve_train_val_inputs(config)
-    dataset = _build_dataset(config, vocab, train_inputs, limit_files=None if val_inputs else config.limit_files)
-    loader = DataLoader(
-        dataset,
-        batch_size=config.batch_size,
-        collate_fn=PolicyCollator(pad_id=vocab.pad_id, max_length=config.max_length),
-        num_workers=config.num_workers,
-    )
-    val_loader = _build_val_loader(config, vocab, val_inputs)
-    model_config = ModelConfig.preset(
-        config.model_size,
-        vocab_size=len(vocab.id_to_token),
-        max_position_embeddings=config.max_length,
-    )
     model = MahjongPolicyModel(model_config).to(device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=config.lr, weight_decay=config.weight_decay)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=config.lr if config.lr is not None else 3e-4,
+                                  weight_decay=config.weight_decay)
+    if checkpoint:
+        model.load_state_dict(torch.load(checkpoint.path('model.pt'), map_location='cpu', weights_only=True))
+        optimizer.load_state_dict(torch.load(checkpoint.path('optimizer.pt'), map_location='cpu', weights_only=True))
+        if config.lr is not None:
+            for group in optimizer.param_groups:
+                group['lr'] = config.lr
+    config.output_dir.mkdir(parents=True, exist_ok=True)
+    files, val_files, stream = _prepare_inputs(config, saved.get('data_stream'))
+    vocab.save(config.output_dir / 'vocab.json')
+    config = replace(config, lr=optimizer.param_groups[0]['lr'])
+    dataset = _build_dataset(config, vocab, files, stream=stream, training=True)
+    loader = DataLoader(dataset, batch_size=config.batch_size,
+                        collate_fn=PolicyCollator(pad_id=vocab.pad_id, max_length=config.max_length),
+                        num_workers=config.num_workers, generator=torch.Generator().manual_seed(config.seed))
+    val_loader = None
+    if val_files:
+        val_loader = DataLoader(_build_dataset(config, vocab, val_files, training=False),
+                                batch_size=config.batch_size,
+                                collate_fn=PolicyCollator(pad_id=vocab.pad_id, max_length=config.max_length),
+                                num_workers=0, generator=torch.Generator().manual_seed(config.seed + 1))
+    # Iterator construction uses its own generator, so restoring dropout RNG remains exact.
+    if checkpoint and not config.reset_data_stream:
+        restore_rng(checkpoint)
+    return TrainingSetup(config, checkpoint, model_config, model, optimizer, loader, val_loader, stream, steps, samples)
 
-    log_path = config.output_dir / "train.log.jsonl"
-    steps = 0
-    samples_seen = 0
-    final_loss: float | None = None
-    final_accuracy: float | None = None
-    final_val_loss: float | None = None
-    final_val_accuracy: float | None = None
-    start = time.perf_counter()
 
-    if config.resume:
-        steps, samples_seen = _try_resume(config, model, optimizer)
-        start -= samples_seen / max(1, steps) * (time.perf_counter() - start)  # rough offset
-
-    log_mode = "a" if config.resume else "w"
-    with log_path.open(log_mode, encoding="utf-8") as log_file:
-        for batch in loader:
-            if steps >= config.max_steps:
+def prepare_training(config: TrainConfig) -> dict:
+    """Load the real checkpoint and inspect shuffled inputs without updating weights."""
+    setup = _setup(config)
+    config = setup.config
+    setup.model.eval()
+    preview, losses = [], []
+    iterator = iter(setup.loader)
+    with torch.inference_mode():
+        for _ in range(2):
+            batch = next(iterator, None)
+            if batch is None:
                 break
+            preview.extend(batch.sources)
+            device_batch = _batch_to_device(batch, next(setup.model.parameters()).device)
+            output = setup.model(**_model_inputs(device_batch))
+            losses.append(float(output.loss.cpu()))
+    del iterator
+    if not losses:
+        raise RuntimeError('no usable samples found during preparation')
+    files = _read_file_list(Path(setup.stream['training_files']))
+    years = Counter(_year(path) for path in files)
+    ordered = order_files(files, shuffle_files=config.shuffle_files, balance_years=config.balance_years, seed=config.seed)
+    report = {
+        'training_started': False, 'optimizer_updates': 0,
+        'checkpoint': str(setup.checkpoint.path('model.pt').resolve()) if setup.checkpoint else None,
+        'start_step': setup.steps, 'target_step': config.max_steps, 'additional_steps': config.max_steps - setup.steps,
+        'samples_at_checkpoint': setup.samples, 'model_config': asdict(setup.model_config),
+        'learning_rate': setup.optimizer.param_groups[0]['lr'], 'training_files': len(files),
+        'validation_files': len(_read_file_list(Path(setup.stream['validation_files']))) if setup.stream['validation_files'] else 0,
+        'files_by_year': dict(sorted(years.items())), 'file_order_preview': [str(p) for p in ordered[:56]],
+        'batch_sources': preview, 'preview_losses': losses, 'sampler_settings': setup.stream['settings'],
+        'data_stream_reset': config.reset_data_stream, 'train_config': _jsonable_train_config(config),
+        'validation_policy': 'fixed file order; first val_batches batches; training shuffling is disabled for validation',
+        'free_disk_bytes': shutil.disk_usage(config.output_dir).free,
+    }
+    if setup.checkpoint:
+        checkpoint_bytes = sum(setup.checkpoint.path(name).stat().st_size for name in ('model.pt', 'optimizer.pt'))
+        periodic_saves = (config.max_steps // config.save_every - setup.steps // config.save_every) if config.save_every else 0
+        report['estimated_output_bytes'] = checkpoint_bytes * (periodic_saves + 1)
+    (config.output_dir / 'preflight.json').write_text(json.dumps(report, ensure_ascii=False, indent=2) + '\n')
+    return report
+
+
+def train(config: TrainConfig) -> TrainResult:
+    setup = _setup(config)
+    config = setup.config
+    model, optimizer = setup.model, setup.optimizer
+    device = next(model.parameters()).device
+    steps, samples_seen = setup.steps, setup.samples
+    start_step, start_samples = steps, samples_seen
+    final_loss = final_accuracy = final_val_loss = final_val_accuracy = None
+    start = time.perf_counter()
+    log_path = config.output_dir / 'train.log.jsonl'
+    # A new stage has a separate directory/log; an in-place resume appends progress.
+    with log_path.open('a' if config.resume else 'w', encoding='utf-8') as log_file:
+        for batch in setup.loader:
             batch = _batch_to_device(batch, device)
             model.train()
             optimizer.zero_grad(set_to_none=True)
-            output = model(
-                batch.input_ids,
-                batch.attention_mask,
-                batch.choice_positions,
-                batch.action_positions,
-                batch.action_mask,
-                batch.labels,
-            )
-            assert output.loss is not None
+            output = model(**_model_inputs(batch))
             output.loss.backward()
             if config.grad_clip > 0:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), config.grad_clip)
             optimizer.step()
-
             steps += 1
-            batch_size = int(batch.labels.shape[0])
-            samples_seen += batch_size
+            samples_seen += int(batch.labels.shape[0])
+            setup.stream['cursors'].update({str(k): v for k, v in batch.stream_cursors.items()})
+            if batch.stream_cursors:
+                last_worker = next(reversed(batch.stream_cursors))
+                setup.stream['next_worker'] = (last_worker + 1) % max(1, config.num_workers)
             final_loss = float(output.loss.detach().cpu())
             final_accuracy = _accuracy_top1(output.logits.detach(), batch.labels)
-            if steps % config.log_every == 0 or steps == 1:
+            should_log = steps % config.log_every == 0 or steps == start_step + 1 or steps == config.max_steps
+            should_eval = setup.val_loader is not None and (
+                steps == start_step + 1 or steps % (config.eval_every or config.log_every) == 0
+            )
+            if should_eval:
+                final_val_loss, final_val_accuracy = _evaluate(model, setup.val_loader, device, config.val_batches)
+            if should_log or should_eval:
                 elapsed = max(time.perf_counter() - start, 1e-9)
-                should_eval = val_loader is not None and (
-                    steps == 1 or steps % (config.eval_every or config.log_every) == 0
-                )
+                event = {'step': steps, 'samples': samples_seen, 'loss': final_loss,
+                         'accuracy_top1': final_accuracy, 'samples_per_sec': (samples_seen - start_samples) / elapsed,
+                         'session_steps': steps - start_step, 'session_samples': samples_seen - start_samples,
+                         'learning_rate': optimizer.param_groups[0]['lr'], 'device': str(device),
+                         'source_years': dict(Counter(_year(Path(s.split('#', 1)[0])) for s in batch.sources if s))}
                 if should_eval:
-                    final_val_loss, final_val_accuracy = _evaluate(model, val_loader, device, config.val_batches)
-                event = {
-                    "step": steps,
-                    "samples": samples_seen,
-                    "loss": final_loss,
-                    "accuracy_top1": final_accuracy,
-                    "samples_per_sec": samples_seen / elapsed,
-                    "device": str(device),
-                }
-                if final_val_loss is not None and should_eval:
-                    event["val_loss"] = final_val_loss
-                    event["val_accuracy_top1"] = final_val_accuracy
-                log_file.write(json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n")
+                    event.update(val_loss=final_val_loss, val_accuracy_top1=final_val_accuracy)
+                log_file.write(json.dumps(event, ensure_ascii=False, separators=(',', ':')) + '\n')
                 log_file.flush()
-                message = f"step={steps} samples={samples_seen} loss={final_loss:.4f} acc={final_accuracy:.3f}"
-                if final_val_loss is not None and should_eval:
-                    message += f" val_loss={final_val_loss:.4f} val_acc={final_val_accuracy:.3f}"
-                print(message)
-
-            if config.save_every > 0 and steps % config.save_every == 0:
-                _save_checkpoint(config, model_config, model, optimizer, steps, samples_seen)
-
-    _save_outputs(
-        config,
-        model_config,
-        model,
-        optimizer,
-        steps,
-        samples_seen,
-        final_loss,
-        final_accuracy,
-        final_val_loss,
-        final_val_accuracy,
-    )
-    return TrainResult(
-        steps=steps,
-        samples=samples_seen,
-        final_loss=final_loss,
-        final_accuracy_top1=final_accuracy,
-        final_val_loss=final_val_loss,
-        final_val_accuracy_top1=final_val_accuracy,
-        output_dir=config.output_dir,
-    )
+                print(f"step={steps} samples={samples_seen} loss={final_loss:.4f} acc={final_accuracy:.3f} "
+                      f"samples/s={event['samples_per_sec']:.2f}", flush=True)
+            if config.save_every and steps % config.save_every == 0:
+                state = _train_state(setup, steps, samples_seen)
+                save_checkpoint(Checkpoint(config.output_dir / 'checkpoints', f'step_{steps}_'),
+                                setup.model_config, model, optimizer, state)
+            if steps >= config.max_steps:
+                break
+    state = _train_state(setup, steps, samples_seen)
+    state.update(final_loss=final_loss, final_accuracy_top1=final_accuracy,
+                 final_val_loss=final_val_loss, final_val_accuracy_top1=final_val_accuracy)
+    save_checkpoint(Checkpoint(config.output_dir), setup.model_config, model, optimizer, state)
+    return TrainResult(steps, samples_seen, final_loss, final_accuracy, final_val_loss, final_val_accuracy, config.output_dir)
 
 
-def _try_resume(config: TrainConfig, model: MahjongPolicyModel, optimizer: torch.optim.Optimizer) -> tuple[int, int]:
-    """Load checkpoint and return resumed step/sample counts."""
-    model_path = config.output_dir / "model.pt"
-    optimizer_path = config.output_dir / "optimizer.pt"
-    state_path = config.output_dir / "train_state.json"
-    if not model_path.exists():
-        raise FileNotFoundError(f"resume requested but checkpoint not found: {model_path}")
-    if not optimizer_path.exists():
-        raise FileNotFoundError(f"resume requested but optimizer state not found: {optimizer_path}")
-    if not state_path.exists():
-        raise FileNotFoundError(f"resume requested but train_state not found: {state_path}")
-
-    model.load_state_dict(torch.load(model_path, map_location="cpu", weights_only=True))
-    optimizer.load_state_dict(torch.load(optimizer_path, map_location="cpu", weights_only=True))
-    state = json.loads(state_path.read_text(encoding="utf-8"))
-    steps = int(state.get("steps", 0))
-    samples = int(state.get("samples", 0))
-    print(f"resumed from step={steps} samples={samples}")
-    return steps, samples
+def _train_state(setup: TrainingSetup, steps: int, samples: int) -> dict:
+    return {'steps': steps, 'samples': samples, 'train_config': _jsonable_train_config(setup.config),
+            'data_stream': setup.stream,
+            'resumed_from': str(setup.checkpoint.path('model.pt').resolve()) if setup.checkpoint else None}
 
 
-def _save_checkpoint(
-    config: TrainConfig,
-    model_config: ModelConfig,
-    model: MahjongPolicyModel,
-    optimizer: torch.optim.Optimizer,
-    steps: int,
-    samples_seen: int,
-) -> None:
-    """Save a periodic checkpoint without overwriting the final outputs."""
-    ckpt_dir = config.output_dir / "checkpoints"
-    ckpt_dir.mkdir(exist_ok=True)
-    prefix = f"step_{steps}"
-    torch.save(model.state_dict(), ckpt_dir / f"{prefix}_model.pt")
-    torch.save(optimizer.state_dict(), ckpt_dir / f"{prefix}_optimizer.pt")
-    (ckpt_dir / f"{prefix}_model_config.json").write_text(
-        json.dumps(asdict(model_config), ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
-    train_state = {
-        "steps": steps,
-        "samples": samples_seen,
-        "train_config": _jsonable_train_config(config),
-    }
-    (ckpt_dir / f"{prefix}_train_state.json").write_text(
-        json.dumps(train_state, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
-    print(f"saved checkpoint to {ckpt_dir}/{prefix}_*")
+def _prepare_inputs(config: TrainConfig, saved_stream: dict | None):
+    settings = _sampler_settings(config)
+    inputs = [str(p.absolute()) for p in config.inputs]
+    if saved_stream and not config.reset_data_stream:
+        if settings != saved_stream['settings'] or inputs != saved_stream['inputs']:
+            raise ValueError('sampling/batch/worker settings or inputs changed; use --reset-data-stream for a new stage')
+        stream = {**saved_stream, 'cursors': dict(saved_stream['cursors'])}
+        files = _read_file_list(Path(stream['training_files']))
+        val_files = _read_file_list(Path(stream['validation_files'])) if stream['validation_files'] else None
+        requested_val = _resolve_val_files(config, files) if config.val_manifest or config.val_inputs else val_files
+        if requested_val is not None and {p.absolute() for p in requested_val} != {p.absolute() for p in val_files or []}:
+            raise ValueError('validation split changed; use --reset-data-stream for a new stage')
+    else:
+        files, val_files = _resolve_train_val_inputs(config)
+        stream = {'settings': settings, 'inputs': inputs, 'cursors': {}, 'next_worker': 0}
+    train_manifest = config.output_dir / 'training_files.txt'
+    val_manifest = config.output_dir / 'validation_files.txt'
+    _write_file_list(train_manifest, files)
+    if val_files:
+        _write_file_list(val_manifest, val_files)
+    stream.update(training_files=str(train_manifest.resolve()), validation_files=str(val_manifest.resolve()) if val_files else None)
+    return files, val_files, stream
 
 
 def _load_or_build_vocab(config: TrainConfig) -> MahjongVocab:
     if config.vocab_path is not None:
         return MahjongVocab.load(config.vocab_path)
-    samples = iter_policy_samples(
-        config.inputs,
-        data_format=config.data_format,
-        limit_files=config.limit_files,
-        limit_records=config.limit_records,
-        strict=config.strict,
-        shuffle_files=False,
-        seed=config.seed,
-    )
-    return build_vocab(samples)
+    return build_vocab(iter_policy_samples(config.inputs, data_format=config.data_format,
+        limit_files=config.limit_files, limit_records=config.limit_records, strict=config.strict, seed=config.seed))
 
 
-def _build_dataset(
-    config: TrainConfig,
-    vocab: MahjongVocab,
-    inputs: list[Path],
-    *,
-    limit_files: int | None,
-):
-    if config.data_format == "jsonl":
-        return JsonlPolicyDataset(inputs, vocab=vocab, limit_records=config.limit_records)
-    if config.data_format == "mjson":
-        return MjsonStreamingPolicyDataset(
-            inputs,
-            vocab=vocab,
-            limit_files=limit_files,
-            limit_records=config.limit_records,
-            strict=config.strict,
-            shuffle_files=config.shuffle_files,
-            seed=config.seed,
-        )
-    raise ValueError(f"unknown data_format: {config.data_format}")
-
-
-def _build_val_loader(config: TrainConfig, vocab: MahjongVocab, val_inputs: list[Path] | None) -> DataLoader | None:
-    if val_inputs is None or len(val_inputs) == 0:
-        return None
-    dataset = _build_dataset(config, vocab, val_inputs, limit_files=None)
-    return DataLoader(
-        dataset,
-        batch_size=config.batch_size,
-        collate_fn=PolicyCollator(pad_id=vocab.pad_id, max_length=config.max_length),
-        # Validation is intentionally bounded by val_batches; extra workers add overhead for small eval slices.
-        num_workers=0,
-    )
+def _build_dataset(config: TrainConfig, vocab: MahjongVocab, files: list[Path], *, stream=None, training: bool):
+    cursors = {int(k): v for k, v in stream['cursors'].items()} if stream else {}
+    common = dict(vocab=vocab, limit_records=config.limit_records if training else None,
+                  resume_cursors=cursors, next_worker=stream['next_worker'] if stream else 0,
+                  repeat=training and config.limit_records is None)
+    if config.data_format == 'jsonl':
+        return JsonlPolicyDataset(files, **common)
+    return MjsonStreamingPolicyDataset([], files=files, strict=config.strict,
+        shuffle_files=config.shuffle_files if training else False,
+        balance_years=config.balance_years if training else False,
+        shuffle_buffer_size=config.shuffle_buffer_size if training else 0, seed=config.seed, **common)
 
 
 def _resolve_train_val_inputs(config: TrainConfig) -> tuple[list[Path], list[Path] | None]:
-    if config.val_ratio == 0.0 and not config.val_inputs and config.val_manifest is None:
-        return list(config.inputs), None
-    if config.data_format != "mjson":
-        raise ValueError("validation split currently supports mjson inputs only")
-
-    all_files = _collect_mjson_files(
-        config.inputs,
-        limit_files=config.limit_files,
-        shuffle_files=config.shuffle_files,
-        seed=config.seed,
-    )
+    if config.data_format == 'jsonl':
+        if config.val_inputs or config.val_manifest or config.val_ratio:
+            raise ValueError('validation split currently supports mjson inputs only')
+        return [p.absolute() for p in config.inputs], None
+    all_files = _collect_mjson_files(config.inputs, limit_files=config.limit_files)
+    all_files = [p.absolute() for p in all_files]
     val_files = _resolve_val_files(config, all_files)
-    val_set = {path.resolve() for path in val_files}
-    train_files = [path for path in all_files if path.resolve() not in val_set]
-    if not train_files:
-        raise ValueError("validation split left no training files")
     if not val_files:
-        raise ValueError("validation split produced no validation files")
-    _write_file_list(config.output_dir / "validation_files.txt", val_files)
+        return all_files, None
+    val_files = [p.absolute() for p in val_files]
+    val_set = set(val_files)
+    missing = val_set - set(all_files)
+    if missing and not config.val_inputs:
+        raise ValueError(f'validation files outside training inputs: {next(iter(missing))}')
+    train_files = [p for p in all_files if p not in val_set]
+    if not train_files:
+        raise ValueError('validation split left no training files')
     return train_files, val_files
 
 
@@ -318,90 +338,74 @@ def _resolve_val_files(config: TrainConfig, all_files: list[Path]) -> list[Path]
         return _read_file_list(config.val_manifest)
     if config.val_inputs:
         return _collect_mjson_files(config.val_inputs)
-    if config.val_ratio <= 0.0:
+    if config.val_ratio <= 0:
         return []
     if len(all_files) < 2:
-        raise ValueError("val_ratio requires at least two mjson files")
-    rng = random.Random(config.seed)
+        raise ValueError('val_ratio requires at least two mjson files')
     shuffled = list(all_files)
-    rng.shuffle(shuffled)
-    val_count = max(1, round(len(shuffled) * config.val_ratio))
-    val_count = min(val_count, len(shuffled) - 1)
-    return sorted(shuffled[:val_count])
+    random.Random(config.seed).shuffle(shuffled)
+    count = min(len(shuffled) - 1, max(1, round(len(shuffled) * config.val_ratio)))
+    return sorted(shuffled[:count])
 
 
 def _read_file_list(path: Path) -> list[Path]:
-    if not path.exists():
-        raise FileNotFoundError(path)
-    files = [Path(line.strip()) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    files = [Path(line.strip()) for line in path.read_text(encoding='utf-8').splitlines() if line.strip()]
     if not files:
-        raise ValueError(f"validation manifest is empty: {path}")
+        raise ValueError(f'file manifest is empty: {path}')
     return files
 
 
 def _write_file_list(path: Path, files: list[Path]) -> None:
-    path.write_text("".join(f"{file}\n" for file in files), encoding="utf-8")
+    with path.open('w', encoding='utf-8') as f:
+        for file in files:
+            f.write(str(file.absolute()) + '\n')
+
+
+def _year(path: Path) -> str:
+    return next((s for s in reversed(path.parts[:-1]) if len(s) == 4 and s.isdigit()), path.parent.name)
+
+
+def _model_inputs(batch: PolicyBatch) -> dict:
+    return {name: getattr(batch, name) for name in ('input_ids', 'attention_mask', 'choice_positions',
+                                                 'action_positions', 'action_mask', 'labels')}
 
 
 def _batch_to_device(batch: PolicyBatch, device: torch.device) -> PolicyBatch:
-    return PolicyBatch(
-        input_ids=batch.input_ids.to(device),
-        attention_mask=batch.attention_mask.to(device),
-        choice_positions=batch.choice_positions.to(device),
-        action_positions=batch.action_positions.to(device),
-        action_mask=batch.action_mask.to(device),
-        labels=batch.labels.to(device),
-        decision_types=batch.decision_types,
-    )
+    return PolicyBatch(**{name: getattr(batch, name).to(device) for name in _model_inputs(batch)},
+                       decision_types=batch.decision_types, stream_cursors=batch.stream_cursors, sources=batch.sources)
 
 
 def _accuracy_top1(logits: torch.Tensor, labels: torch.Tensor) -> float:
-    predictions = logits.argmax(dim=-1)
-    return float((predictions == labels).float().mean().cpu())
+    return float((logits.argmax(-1) == labels).float().mean().cpu())
 
 
 @torch.no_grad()
-def _evaluate(
-    model: MahjongPolicyModel,
-    loader: DataLoader,
-    device: torch.device,
-    max_batches: int,
-) -> tuple[float, float]:
+def _evaluate(model, loader: DataLoader, device: torch.device, max_batches: int) -> tuple[float, float]:
     was_training = model.training
     model.eval()
     try:
-        losses: list[float] = []
-        accuracies: list[float] = []
-        for i, batch in enumerate(loader):
-            if i >= max_batches:
+        losses, accuracies = [], []
+        iterator = iter(loader)
+        for _ in range(max_batches):
+            batch = next(iterator, None)
+            if batch is None:
                 break
             batch = _batch_to_device(batch, device)
-            output = model(
-                batch.input_ids,
-                batch.attention_mask,
-                batch.choice_positions,
-                batch.action_positions,
-                batch.action_mask,
-                batch.labels,
-            )
-            assert output.loss is not None
-            losses.append(float(output.loss.detach().cpu()))
-            accuracies.append(_accuracy_top1(output.logits.detach(), batch.labels))
+            output = model(**_model_inputs(batch))
+            losses.append(float(output.loss.cpu()))
+            accuracies.append(_accuracy_top1(output.logits, batch.labels))
         if not losses:
-            raise RuntimeError("validation loader produced no batches")
+            raise RuntimeError('validation loader produced no batches')
         return sum(losses) / len(losses), sum(accuracies) / len(accuracies)
     finally:
-        if was_training:
-            model.train()
+        model.train(was_training)
 
 
 def _resolve_device(device: str) -> torch.device:
-    if device == "auto":
-        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    if device == "cuda" and not torch.cuda.is_available():
-        raise RuntimeError("CUDA was requested but is not available")
-    if device not in {"cpu", "cuda"}:
-        raise ValueError("device must be auto, cpu, or cuda")
+    if device == 'auto':
+        return torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    if device == 'cuda' and not torch.cuda.is_available():
+        raise RuntimeError('CUDA requested but unavailable')
     return torch.device(device)
 
 
@@ -412,44 +416,10 @@ def _set_seed(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
-def _save_outputs(
-    config: TrainConfig,
-    model_config: ModelConfig,
-    model: MahjongPolicyModel,
-    optimizer: torch.optim.Optimizer,
-    steps: int,
-    samples_seen: int,
-    final_loss: float | None,
-    final_accuracy: float | None,
-    final_val_loss: float | None,
-    final_val_accuracy: float | None,
-) -> None:
-    torch.save(model.state_dict(), config.output_dir / "model.pt")
-    torch.save(optimizer.state_dict(), config.output_dir / "optimizer.pt")
-    (config.output_dir / "model_config.json").write_text(
-        json.dumps(asdict(model_config), ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
-    train_state = {
-        "steps": steps,
-        "samples": samples_seen,
-        "final_loss": final_loss,
-        "final_accuracy_top1": final_accuracy,
-        "final_val_loss": final_val_loss,
-        "final_val_accuracy_top1": final_val_accuracy,
-        "train_config": _jsonable_train_config(config),
-    }
-    (config.output_dir / "train_state.json").write_text(
-        json.dumps(train_state, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
-
-
 def _jsonable_train_config(config: TrainConfig) -> dict:
     data = asdict(config)
-    data["inputs"] = [str(path) for path in config.inputs]
-    data["output_dir"] = str(config.output_dir)
-    data["vocab_path"] = str(config.vocab_path) if config.vocab_path is not None else None
-    data["val_inputs"] = [str(path) for path in config.val_inputs] if config.val_inputs is not None else None
-    data["val_manifest"] = str(config.val_manifest) if config.val_manifest is not None else None
+    for key in ('output_dir', 'vocab_path', 'val_manifest', 'resume_from'):
+        data[key] = str(data[key]) if data[key] is not None else None
+    data['inputs'] = [str(p) for p in config.inputs]
+    data['val_inputs'] = [str(p) for p in config.val_inputs] if config.val_inputs is not None else None
     return data

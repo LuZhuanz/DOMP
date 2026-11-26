@@ -137,6 +137,7 @@ class TokenizedSample:
     label: int
     decision_type: str
     source: str | None = None
+    stream_cursor: dict | None = None
 
 
 def tokenize_text(text: str, *, score_mode: str = RAW_SCORE_MODE) -> list[str]:
