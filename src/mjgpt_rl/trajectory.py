@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from bisect import bisect_right
 from dataclasses import asdict, dataclass, field
+import numpy as np
 import torch
 from mjgpt_training.tokenizer import TokenizedSample
 from .grp import RANK_REWARDS, round_feature
@@ -24,6 +26,8 @@ class Decision:
     terminated: bool = False
     advantage: float = 0.
     target: float = 0.
+
+    z_oracle: np.ndarray | None = None
 
     @property
     def autonomous(self):
@@ -55,6 +59,11 @@ class Episode:
 
 
 def assign_rewards(episode, events, grp=None):
+    starts = [(i, e) for i, e in enumerate(events) if e['type'] == 'start_kyoku']
+    assign_round_rewards(episode, starts, grp)
+
+
+def assign_round_rewards(episode, starts, grp=None):
     records = episode.decisions
     if not records:
         return
@@ -65,17 +74,20 @@ def assign_rewards(episode, events, grp=None):
     if grp is None:
         records[-1].reward = terminal_reward
     else:
-        starts = [(i, e) for i, e in enumerate(events) if e['type'] == 'start_kyoku']
         rewards, probabilities, values = grp.rewards([round_feature(e) for _, e in starts],
                                                     episode.seat, episode.rank)
         # Reward boundaries belong to the transition after the last preceding decision.
         # Before the first learner action, retain accumulated rewards on its first transition.
-        boundaries = [i for i, _ in starts[1:]] + [len(events)]
+        boundaries = [i for i, _ in starts[1:]] + [float('inf')]
         cursor = 0
         for boundary, reward in zip(boundaries, rewards):
             while cursor + 1 < len(records) and records[cursor + 1].event_index < boundary:
                 cursor += 1
             records[cursor].reward += reward
+        if records[0].z_oracle is not None:
+            indices = [index for index, _ in starts]
+            for record in records:
+                record.z_oracle[-1] = values[bisect_right(indices, record.event_index) - 1]
         episode.reward_details = dict(probabilities=probabilities, values=values,
                                       round_rewards=rewards, terminal_reward=terminal_reward)
     records[-1].terminated = True
@@ -86,19 +98,22 @@ def compute_returns(episodes, gamma=1., gae_lambda=.95):
     for episode in episodes:
         if episode.decisions and not episode.decisions[-1].terminated:
             raise ValueError('incomplete episode cannot enter PPO')
-        advantage = 0.
-        next_value = 0.
-        for record in reversed(episode.decisions):
-            continuation = 0. if record.terminated else 1.
-            delta = record.reward + gamma * continuation * next_value - record.old_value
-            advantage = delta + gamma * gae_lambda * continuation * advantage
-            record.advantage = advantage
-            record.target = advantage + record.old_value
-            next_value = record.old_value
+        advantage = np.float32(0)
+        values = np.array([r.old_value for r in episode.decisions] + [0.], dtype=np.float32)
+        rewards = np.array([r.reward for r in episode.decisions], dtype=np.float32)
+        continuation = np.array([not r.terminated for r in episode.decisions], dtype=np.float32)
+        discounts = np.float32(gamma) * continuation
+        deltas = rewards + discounts * values[1:] - values[:-1]
+        traces = discounts * np.float32(gae_lambda)
+        for i in reversed(range(len(episode.decisions))):
+            record = episode.decisions[i]
+            advantage = deltas[i] + traces[i] * advantage
+            record.advantage = float(advantage)
+            record.target = float(advantage + values[i])
         records.extend(episode.decisions)
     active = [r for r in records if r.autonomous]
     if active:
-        advantages = torch.tensor([r.advantage for r in active], dtype=torch.float64)
+        advantages = torch.tensor([r.advantage for r in active], dtype=torch.float32)
         scale = advantages.std(unbiased=False).item()
         mean = advantages.mean().item()
         for record in active:

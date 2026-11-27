@@ -7,11 +7,11 @@ from dataclasses import dataclass
 from riichienv import ActionType, HandEvaluator
 
 from mjgpt_converter.actions import LegalAction
-from mjgpt_converter.encoder import encode_state
+from mjgpt_converter.encoder import encode_state, visible_lines, decision_lines
 from mjgpt_converter.state import GameState, Meld, RiverDiscard
-from mjgpt_converter.tiles import from_rel, index_tile, normalize_tile, sort_tiles, tile_base
+from mjgpt_converter.tiles import called_by_rel, player_order, rel_name, from_rel, index_tile, normalize_tile, sort_tiles, tile_base
 from mjgpt_training.samples import PolicySample
-from mjgpt_training.tokenizer import tokenize_text
+from mjgpt_training.tokenizer import tokenize_text, TokenizedSample
 
 
 ORDER = {name: i for i, name in enumerate([
@@ -36,6 +36,8 @@ class PlayerView:
     """Only this seat's observation enters the policy encoder."""
 
     def __init__(self, seat: int):
+        self.event_index = -1
+        self.river_tokens = {}
         self.seat = seat
         self.state = GameState()
         self.trigger_actor: int | None = None
@@ -58,6 +60,7 @@ class PlayerView:
         player.draw = tile_text(drawn) if drawn is not None else None
 
     def apply_event(self, event: dict) -> None:
+        self.event_index += 1
         state = self.state
         typ = event["type"]
         if typ == "start_game":
@@ -66,6 +69,7 @@ class PlayerView:
             visible = dict(event, tehais=[[] for _ in range(4)])
             state.start_kyoku(visible)
             self.river_order = []
+            self.river_tokens.clear()
             self.trigger_actor = self.trigger_tile = None
         elif typ == "tsumo":
             state.wall_left = max(0, state.wall_left - 1)
@@ -158,6 +162,58 @@ class PlayerView:
         for candidate in sorted(candidates, key=lambda c: (ORDER[c.action.kind], c.action.text)):
             unique.setdefault(candidate.action.text, candidate)
         return decision_type, list(unique.values())
+
+    def encoded_sample(self, kind, candidates, vocab, max_length):
+        """Encode the SFT prefix directly, trimming whole old discards in event order."""
+        seat, state = self.seat, self.state
+        prefix = vocab.encode_tokens(tokenize_text("\n".join(visible_lines(state, seat)),
+                                                  score_mode=vocab.score_mode()))
+        prefix.append(vocab.token_to_id["<RIVERS>"])
+        reaction = kind == "REACTION_TO_DISCARD"
+        lines = decision_lines(seat, kind, self.trigger_actor if reaction else None,
+                               self.trigger_tile if reaction else None)
+        suffix = vocab.encode_tokens(" ".join(lines).split())
+        positions = []
+        for i, candidate in enumerate(candidates):
+            suffix.extend(vocab.encode_tokens([f"<A{i}>", *candidate.action.text.split(), f"</A{i}>"]))
+            positions.append(len(suffix) - 1)
+        suffix.extend(vocab.encode_tokens(["</LEGAL_ACTIONS>", "<CHOICE>"]))
+        rivers = []
+        for owner in range(4):
+            fragments = []
+            for discard in state.players[owner].river:
+                key = (discard.tile, discard.source, discard.riichi_decl, discard.post_riichi, discard.called_by)
+                if key not in self.river_tokens:
+                    tokens = [discard.tile, discard.source]
+                    if discard.riichi_decl:
+                        tokens.append("RIICHI_DECL")
+                    if discard.post_riichi:
+                        tokens.append("POST_RIICHI")
+                    if discard.called_by is not None:
+                        tokens.append(called_by_rel(discard.called_by, seat))
+                    self.river_tokens[key] = vocab.encode_tokens(tokens)
+                fragments.append(self.river_tokens[key])
+            rivers.append(fragments)
+        length = len(prefix) + len(suffix) + 4 + sum(
+            sum(map(len, fragments)) if fragments else 1 for fragments in rivers)
+        skips = [0] * 4
+        for owner, index in self.river_order:
+            if length <= max_length:
+                break
+            if index < len(rivers[owner]) - 1:
+                length -= len(rivers[owner][index])
+                skips[owner] += 1
+        if length > max_length:
+            raise ValueError("state and legal actions exceed checkpoint context length")
+        for owner in player_order(seat):
+            prefix.extend(vocab.encode_tokens([rel_name(owner, seat)]))
+            for fragment in rivers[owner][skips[owner]:]:
+                prefix.extend(fragment)
+            if not rivers[owner]:
+                prefix.extend(vocab.encode_tokens(["EMPTY"]))
+        positions = [len(prefix) + p for p in positions]
+        prefix.extend(suffix)
+        return TokenizedSample(prefix, len(prefix) - 1, positions, 0, kind), sum(skips)
 
     def sample(self, decision_type: str, candidates: list[Candidate], vocab, max_length: int):
         state = self.state

@@ -31,6 +31,15 @@ def summarize_results(results):
                 riichi_rate=totals['riichis'] / max(1, totals['hands']))
 
 
+def summarize_evaluation(results):
+    summary = summarize_results(results)
+    summary['opponents'] = {kind: summarize_results([r for r in results if r['opponent'] == kind])
+                            for kind in ('heuristic', 'sft')}
+    summary['average_rank'] = sum(v['average_rank'] for v in summary['opponents'].values()) / 2
+    summary['average_net_score'] = sum(v['average_net_score'] for v in summary['opponents'].values()) / 2
+    return summary
+
+
 def paired_bootstrap(candidate, baseline, *, repetitions=2000, seed=43):
     def indexed(rows):
         data = {}
@@ -60,51 +69,70 @@ def paired_bootstrap(candidate, baseline, *, repetitions=2000, seed=43):
 
 
 def evaluate_checkpoint(model, vocab, reference, *, seeds, output_dir, parallel_envs=8,
-                        inference_batch=16, deadline=None, replay_limit=16):
+                        inference_batch=16, deadline=None, replay_limit=16, collection=None, precision="fp32", completed_rows=()):
     from mjgpt_inference.runner import play_game_steps
     from mjgpt_inference.policy import BaselineAgent
     from .collector import RolloutAgent, drive_games
-    from .model import MahjongActorCritic
     import shutil
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=False)
     write_json(output_dir / 'run.json', dict(mode='hanchan', seeds=list(seeds),
                                           action_selection='argmax', format_version=1))
-    opponent_actor = MahjongActorCritic(reference).to(next(model.parameters()).device).eval()
-    results, jobs = [], []
-    def finish():
-        nonlocal jobs
-        rows = drive_games(jobs, inference_batch, deadline)
+    policy = getattr(model, 'policy', model)
+    if collection is not None and collection.env_workers:
+        from .fast_collector import Game, InferencePool
+        device = next(policy.parameters()).device
+        policies = dict(learner=policy, sft=reference)
+        results = list(completed_rows)
+        completed = {(r['opponent'], r['seed'], r['challenger_seat']) for r in results}
         jobs = []
-        for row in rows:
-            row['opponent'] = row['agents'][(row['challenger_seat'] + 1) % 4]
-        results.extend(rows)
-        for row in results[replay_limit:]:
-            directory = output_dir / 'games' / row['game_id']
-            if directory.exists():
-                shutil.rmtree(directory)
-    for kind in ('heuristic', 'sft'):
-        for seed in seeds:
-            for seat in range(4):
-                if kind == 'heuristic':
-                    agents = [BaselineAgent('heuristic') for _ in range(4)]
-                else:
-                    agents = [RolloutAgent(opponent_actor, vocab, None, seed=0, version=0,
-                                          sampling=False, name='sft') for _ in range(4)]
-                agents[seat] = RolloutAgent(model, vocab, None, seed=0, version=0,
-                                           sampling=False, name='candidate')
-                jobs.append(play_game_steps(agents, seed=seed, mode='hanchan',
-                          game_id=f'{kind}-seed-{seed}-seat-{seat}', output_dir=output_dir,
-                          challenger_seat=seat))
-                if len(jobs) == parallel_envs:
-                    finish()
-    if jobs:
-        finish()
-    summary = summarize_results(results)
-    summary['opponents'] = {kind: summarize_results([r for r in results if r['opponent'] == kind])
-                            for kind in ('heuristic', 'sft')}
-    summary['average_rank'] = sum(v['average_rank'] for v in summary['opponents'].values()) / 2
-    summary['average_net_score'] = sum(v['average_net_score'] for v in summary['opponents'].values()) / 2
+        for kind in ('heuristic', 'sft'):
+            for seed in seeds:
+                for seat in range(4):
+                    if (kind, seed, seat) in completed:
+                        continue
+                    jobs.append(Game(f'{kind}-seed-{seed}-seat-{seat}', seed, (seat,), kind, False,
+                                     output_dir if len(jobs) < replay_limit else None))
+        if jobs:
+            pool = InferencePool(vocab, policy.config.max_position_embeddings, collection, device, precision)
+            try:
+                size = collection.env_workers * collection.envs_per_worker
+                for offset in range(0, len(jobs), size):
+                    results.extend(row for row, _, _ in pool.run(jobs[offset:offset+size], policies, deadline))
+            finally:
+                pool.close()
+    else:
+        reference.to(next(policy.parameters()).device).eval()
+        results, jobs = [], []
+        def finish():
+            nonlocal jobs
+            rows = drive_games(jobs, inference_batch, deadline)
+            jobs = []
+            for row in rows:
+                row['opponent'] = row['agents'][(row['challenger_seat'] + 1) % 4]
+            results.extend(rows)
+            for row in results[replay_limit:]:
+                directory = output_dir / 'games' / row['game_id']
+                if directory.exists():
+                    shutil.rmtree(directory)
+        for kind in ('heuristic', 'sft'):
+            for seed in seeds:
+                for seat in range(4):
+                    if kind == 'heuristic':
+                        agents = [BaselineAgent('heuristic') for _ in range(4)]
+                    else:
+                        agents = [RolloutAgent(reference, vocab, None, seed=0, version=0,
+                                              sampling=False, name='sft', precision=precision) for _ in range(4)]
+                    agents[seat] = RolloutAgent(policy, vocab, None, seed=0, version=0,
+                                               sampling=False, name='candidate', precision=precision)
+                    jobs.append(play_game_steps(agents, seed=seed, mode='hanchan',
+                              game_id=f'{kind}-seed-{seed}-seat-{seat}', output_dir=output_dir,
+                              challenger_seat=seat))
+                    if len(jobs) == parallel_envs:
+                        finish()
+        if jobs:
+            finish()
+    summary = summarize_evaluation(results)
     # Per-hand behavior statistics retain full coverage before replay pruning via result summaries.
     write_json(output_dir / 'results.json', results)
     write_json(output_dir / 'evaluation.json', summary)

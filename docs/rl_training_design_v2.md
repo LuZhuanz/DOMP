@@ -1,6 +1,6 @@
 # Mahjong GPT 强化学习训练设计 v2（特权 Critic + 高吞吐长期训练）
 
-状态：设计定稿，待分阶段实施。本设计基于已完成 SFT 预训练的 `base` 模型（12 层 / 768 维，约 1.1 亿参数，默认起点 `out/train/base_all_years_shuffled_stage1/checkpoints/step_340000_model.pt`），面向 **24 GB 显存单卡服务器（以 Tesla P40 为主，原生兼容 RTX 4090）+ 6 核以上 CPU**，目标是进行**高吞吐、长期可持续进化的平均顺位优化**。
+GRP、采样、PPO 和分级评测已实现，目标 GPU 的性能数据待实测。本设计基于已完成 SFT 预训练的 `base` 模型（12 层 / 768 维，约 1.1 亿参数，默认起点 `out/train/base_all_years_shuffled_stage1/checkpoints/step_340000_model.pt`），面向 **24 GB 显存单卡服务器（以 Tesla P40 为主，原生兼容 RTX 4090）+ 6 核以上 CPU**，目标是进行**高吞吐、长期可持续进化的平均顺位优化**。
 
 与 v1 本地原型设计（[rl_training_design.md](rl_training_design.md)）保持策略权重格式与推理接口完全兼容。
 
@@ -84,13 +84,13 @@ flowchart TB
 | --- | --- | --- | --- |
 | **1. 三家对手暗牌计数** | `3 × 34 = 102` | 下家/对家/上家暗牌中 34 种牌的枚数 `/ 4.0` | 直接暴露对手手牌结构与危险花色 |
 | **2. 三家对手暗牌赤宝牌** | `3 × 3 = 9` | 三家手中是否持有 `5mr / 5pr / 5sr`（0 或 1） | 刻画对手隐藏打点 |
-| **3. 四家威胁与进度摘要** | `4 × 8 = 32` | 每家 8 维：`is_tenpai`（0/1）、`shanten / 8.0`（通过 `calculate_shanten([t//4 for t in hand])` 或向听函数）、`wait_count / 10.0`（`len(HandEvaluator.get_waits())`）、`riichi_declared`（0/1）、`open_meld_count / 4.0`、`total_dora_count / 8.0`（手牌+副露含赤与表宝牌）、`is_oya`（0/1）、`furiten_or_reach_stage`（0/1） | 快速刻画四家攻防态势与听牌速度 |
+| **3. 四家威胁与进度摘要** | `4 × 8 = 32` | 每家 8 维：`is_tenpai`（0/1）、`shanten / 8.0`（通过 `calculate_shanten(hand)`，传引擎物理牌 ID）、`wait_count / 10.0`（`len(HandEvaluator.get_waits())`）、`riichi_declared`（0/1）、`open_meld_count / 4.0`、`total_dora_count / 8.0`（手牌+副露含赤与表宝牌）、`is_oya`（0/1）、`furiten_or_reach_stage`（0/1） | 快速刻画四家攻防态势与听牌速度 |
 | **4. 三家对手待牌掩码** | `3 × 34 = 102` | 若对手 `is_tenpai()`，将其 `HandEvaluator.get_waits()` 对应牌种标为 `1.0`，否则全 `0.0` | **核心去噪信号**：区分“对暗听大牌不幸放铳”与“盲目打生张” |
 | **5. 牌山剩余分布（无顺序）** | `34` | 当前 `env.wall` 中 34 种牌的剩余枚数 `/ 4.0`（**严禁编码摸牌先后顺序**） | 反映有效进张与安全牌的真实剩余量，避免过拟合发牌顺序 |
 | **6. 局况与 GRP 锚点** | `9` | `grand_kyoku / 12.0`、`honba / 5.0`、`kyotaku / 5.0`、`live_wall_left / 70.0`、四家相对点数 `(score - 25000) / 30000.0`、当前局开局 GRP 预测期望回报 `U_k` | 将 Critic 锚定在当前局的顺位期望基准上 |
 | **合计** | **288** | 单条样本 `float16` 仅 **576 字节**（10 万条决策仅 55 MB 内存） | 轻量、无序、高信噪比 |
 
-> **实现注意**：已验证 `riichienv==0.4.10` 中 `calculate_shanten` 接收的是 `list[int]`（0..33 的牌种列表，非 34 长度计数数组）；当玩家有副露导致暗牌少于 13 张时，需在实现阶段通过单元测试核对 `calculate_shanten` 对 1/4/7/10 张暗牌的返回值，必要时以 `HandEvaluator(hand, melds).is_tenpai()` 为听牌真值。
+> **引擎实测**　`riichienv==0.4.10` 的 `calculate_shanten` 接收 0..135 的物理牌 ID 列表。`HandEvaluator.get_waits()` 返回 0..33 的牌种。单测覆盖有副露时 1、4、7、10 张暗牌的单骑听牌。
 
 #### 价值预热阶段
 - 正式进入 PPO 前，冻结 `model.policy`，采集一轮完整轨迹（至少 256 场半庄），仅训练特权 Critic（4~6 个 epoch，`lr=1e-3`），同时在日志中记录预热后的 **Value Explained Variance（解释方差）**，确认 Critic 有效拟合后再丢弃预热轨迹、重新采集进入 PPO 第 1 轮。
@@ -119,6 +119,7 @@ $$
 4. **可选真实天凤牌谱 SFT 辅助 Loss（`sft_aux`）**：
    - **默认可开关**（`sft_aux.enabled: true/false`，默认 `weight = 0.02 ~ 0.05`，设为 `0` 或 `enabled: false` 即完全关闭）。
    - **数据源与隔离**：直接复用 [MjsonStreamingPolicyDataset](file:///home/ww_xuerz/archive/GPT-maj/src/mjgpt_training/dataset.py#L206)（跨年份平衡打乱流式读取 `dataset/2018..2024`，或读取预抽取的 `.jsonl.gz` 切片），**强制排除 `out/val_manifest_70files.txt`**，且独立保存流式游标以支持断点续训。
+   - `sft_aux.inputs` 支持牌谱目录、单个 `.mjson` 或每行一个牌谱路径的 `.txt` 清单（相对路径以清单所在目录为准），也可使用带 `source_file` 的 `.jsonl[.gz]` 切片。启用辅助损失时，`prepare --probe-games` 的第一次更新就执行辅助反向传播。探针成功后，原始牌谱的有序文件列表保存在运行目录的 `sft_aux_files.txt`，启动及续训直接读取该快照。
    - **计算方式**：每个 PPO minibatch 步同步采一小批真实天凤样本（`batch_size = 8~16`，走独立的 `microbatch` 反向传播累积梯度），避免把真实牌谱和自博弈样本混在同一个 padding tensor 里。日志中单独追踪 `sft_aux_loss` 与 `sft_aux_top1_acc`。
 
 ---
@@ -130,12 +131,13 @@ $$
 | 桌型 | 默认占比 | 座位配置 | 采集训练样本的座位 | 作用 |
 | --- | --- | --- | --- | --- |
 | **`selfplay_4seat`** | **60%** | 4 座均为当前冻结 Learner（`temperature=1.0`） | **全部 4 个座位（4× 样本产出）** | 吞吐最大化；同桌四家优势零和抵消牌运噪声；推动军备竞赛 |
-| **`vs_sft`** | **20%** | 2 座 Learner（采样）对阵 2 座冻结 `step_340000`（argmax，对家配对，每种子轮换座位）或 1v3 | 所有 Learner 座位 | 锚定人类高水平打法，防止自博弈偏科 |
+| **`vs_sft`** | **20%** | 2 座 Learner（采样）对阵 2 座冻结 `step_340000`（argmax，每个牌山轮换两组对家座位，四场使用两个牌山）或 1v3 | 所有 Learner 座位 | 锚定人类高水平打法，防止自博弈偏科 |
 | **`vs_history`** | **20%** | 2 座 Learner（采样）对阵 2 座历史池对手（argmax）或 1v3 | 所有 Learner 座位 | 防止策略循环克制与灾难性遗忘 |
 
 - **扩展历史池（最多 10 个版本）**：
   - 历史池仅保存纯策略权重（`model.pt` + config + vocab，每份约 440 MB，10 份仅 4.4 GB）。
   - 每次开发评测刷新最优成绩，或每隔固定轮次（如每 10 轮）且未退化时，将当前策略加入历史池；满员后保留早期/中期/近期代表版本，避免池子退化为只剩最近几轮。
+  - 每批并发环境中的新对局组共用一次 PFSP 抽样。跨批的换座组沿用原对手，因此一批最多加载两个历史版本。
   - **PFSP 采样权重**：记录当前 learner 对池中各历史版本的近期平均顺位，对表现更强（让当前 learner 顺位更差）的历史版本分配更高采样概率（如 $w_i \propto \max(0.1,\ \bar{r}_i - 1.5)^2$）。
 
 ---
@@ -219,7 +221,7 @@ flowchart LR
    - 记录 `old_current_kl`、`ref_kl`、`entropy`、`clip_fraction`、`critic_explained_variance`、`sft_aux_loss`、`sft_aux_top1_acc` 与采样/训练吞吐。
 2. **L1 轻量开发快评（每 3~5 轮）**：
    - 固定 30 个开发种子（`2000000..2000029`）× 4 座轮换，分别对阵 `heuristic` 和冻结 `step_340000`（合计 240 场），argmax 执行；
-   - 用于高频跟踪进步曲线，快评显著刷新最佳时自动触发 L2 精评。
+   - 用于高频跟踪进步曲线，快评显著刷新最佳时自动触发 L2 精评，复用当轮快评的 240 场结果，只补余下 560 场。快评与定期精评同轮时，直接从精评结果中提取快评种子。
 3. **L2 完整开发精评（每 10~15 轮，或 L1 刷新最佳时）**：
    - 完整 100 个开发种子（`2000000..2000099`）× 4 座轮换 × 2 对手（合计 800 场），计算按种子簇配对的 2000 次 bootstrap 95% 置信区间；
    - 依据精评主指标更新 `best` 指针并归档进历史池。
@@ -347,3 +349,18 @@ flowchart LR
 4. **阶段 D：服务器 Benchmark 与正式长期训练**
    - 在目标 24 GB 服务器（P40 / 4090）上用 `step_340000` 跑一次 `prepare --probe-games` 性能压测，实测峰值显存、采样速度、PPO 步速与 Critic 解释方差；
    - 确认参数无误后启动正式长期 RL 训练，持续监控 L0/L1/L2 曲线与里程碑 Elo。
+
+## 9. 运行入口
+
+从仓库根目录运行。服务器样例指向第 340000 步的 SFT 权重和 5 万场训练流程生成的 GRP 权重。[服务器配置](../configs/rl.v2.server.example.json)
+
+```bash
+mjgpt-rl prepare-grp --dataset dataset --sample-games 50000 --workers 6 --output-dir out/rl/grp-data-50k
+mjgpt-rl train-grp --data-dir out/rl/grp-data-50k --output-dir out/rl/grp-model-50k --batch-size 512
+mjgpt-rl prepare --config configs/rl.v2.server.example.json --probe-games 80
+mjgpt-rl train --config configs/rl.v2.server.example.json
+```
+
+探针在内存副本上执行 PPO 更新，`prepare.json` 记录实际精度、采样速度、行为概率重算误差、更新速度、解释方差及 CUDA 峰值显存。按当前配置启动或续训时使用同一输出目录。恢复命令为 `mjgpt-rl train --config configs/rl.v2.server.example.json --resume`。
+
+生产训练运行目录的 `train.log.jsonl` 记录逐轮指标，`pointers.json` 提供完整检查点的 `latest` 和 `best` 路径。阶段性定版时可运行 `mjgpt-rl eval --confirmation --config configs/rl.v2.server.example.json --checkpoint <best目录> --output-dir <确认集输出目录>`。

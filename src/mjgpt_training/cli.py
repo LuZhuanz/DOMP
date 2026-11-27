@@ -58,6 +58,10 @@ def main(argv: list[str] | None = None) -> None:
     train_p.add_argument("--val-batches", type=int, default=20)
     train_p.add_argument("--eval-every", type=int, default=0)
     train_p.add_argument("--save-every", type=int, default=0, help="Save a checkpoint every N steps (0=disable)")
+    train_p.add_argument("--step-cooldown", type=float, default=0.0,
+                         help="Idle for this many seconds after each optimizer step")
+    train_p.add_argument("--gpu-temp-limit", type=int, default=None,
+                         help="Pause GPU work at this temperature (C); resume 5 C below it")
     resume_group = train_p.add_mutually_exclusive_group()
     resume_group.add_argument("--resume", action="store_true", help="Resume from highest complete checkpoint in output-dir")
     resume_group.add_argument("--resume-from", type=Path, help="Source model.pt, step_N_model.pt or run directory")
@@ -118,6 +122,8 @@ def main(argv: list[str] | None = None) -> None:
             resume=args.resume,
             resume_from=args.resume_from,
             reset_data_stream=args.reset_data_stream,
+            step_cooldown=args.step_cooldown,
+            gpu_temp_limit=args.gpu_temp_limit,
         )
     if args.cmd == "prepare":
         report = prepare_training(config)

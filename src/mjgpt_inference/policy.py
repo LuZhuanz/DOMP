@@ -40,10 +40,7 @@ class PolicyAgent:
         start = time.perf_counter()
         sample, trimmed = view.sample(decision_type, candidates, self.vocab, self.config.max_position_embeddings)
         batch = self.collator([encode_sample(sample, self.vocab)])
-        inputs = {name: getattr(batch, name).to(self.device) for name in (
-            "input_ids", "attention_mask", "choice_positions", "action_positions", "action_mask",
-        )}
-        logits = self.model(**inputs).logits[0].float()
+        logits = self.model(**batch.policy_inputs(self.device)).logits[0].float()
         probabilities = logits.softmax(-1).cpu().tolist()
         return Prediction(
             int(logits.argmax()), probabilities, logits.cpu().tolist(), sample.input_text, trimmed,

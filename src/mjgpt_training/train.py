@@ -3,11 +3,12 @@ from __future__ import annotations
 import json
 import random
 import shutil
+import subprocess
 import time
 from collections import Counter
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import Literal
+from typing import Callable, Literal
 
 import torch
 from torch.utils.data import DataLoader
@@ -54,6 +55,8 @@ class TrainConfig:
     resume: bool = False
     resume_from: Path | None = None
     reset_data_stream: bool = False
+    step_cooldown: float = 0.0
+    gpu_temp_limit: int | None = None
 
 
 @dataclass(frozen=True)
@@ -97,6 +100,8 @@ def _setup(config: TrainConfig) -> TrainingSetup:
         raise ValueError('invalid validation ratio or batch count')
     if min(config.eval_every, config.save_every) < 0:
         raise ValueError('eval_every and save_every must be nonnegative')
+    if not 0 <= config.step_cooldown < float('inf'):
+        raise ValueError('step_cooldown must be finite and nonnegative')
     if config.balance_years and not config.shuffle_files:
         raise ValueError('balance_years requires shuffle_files')
     if config.data_format != 'mjson' and (config.balance_years or config.shuffle_buffer_size):
@@ -163,6 +168,8 @@ def prepare_training(config: TrainConfig) -> dict:
     setup = _setup(config)
     config = setup.config
     setup.model.eval()
+    device = next(setup.model.parameters()).device
+    temperature_guard = _temperature_guard(device, config.gpu_temp_limit)
     preview, losses = [], []
     iterator = iter(setup.loader)
     with torch.inference_mode():
@@ -170,9 +177,10 @@ def prepare_training(config: TrainConfig) -> dict:
             batch = next(iterator, None)
             if batch is None:
                 break
+            if temperature_guard:
+                temperature_guard()
             preview.extend(batch.sources)
-            device_batch = _batch_to_device(batch, next(setup.model.parameters()).device)
-            output = setup.model(**_model_inputs(device_batch))
+            output = setup.model(**_model_inputs(batch, device))
             losses.append(float(output.loss.cpu()))
     del iterator
     if not losses:
@@ -192,6 +200,7 @@ def prepare_training(config: TrainConfig) -> dict:
         'data_stream_reset': config.reset_data_stream, 'train_config': _jsonable_train_config(config),
         'validation_policy': 'fixed file order; first val_batches batches; training shuffling is disabled for validation',
         'free_disk_bytes': shutil.disk_usage(config.output_dir).free,
+        'step_cooldown': config.step_cooldown, 'gpu_temp_limit': config.gpu_temp_limit,
     }
     if setup.checkpoint:
         checkpoint_bytes = sum(setup.checkpoint.path(name).stat().st_size for name in ('model.pt', 'optimizer.pt'))
@@ -206,6 +215,7 @@ def train(config: TrainConfig) -> TrainResult:
     config = setup.config
     model, optimizer = setup.model, setup.optimizer
     device = next(model.parameters()).device
+    temperature_guard = _temperature_guard(device, config.gpu_temp_limit)
     steps, samples_seen = setup.steps, setup.samples
     start_step, start_samples = steps, samples_seen
     final_loss = final_accuracy = final_val_loss = final_val_accuracy = None
@@ -214,10 +224,11 @@ def train(config: TrainConfig) -> TrainResult:
     # A new stage has a separate directory/log; an in-place resume appends progress.
     with log_path.open('a' if config.resume else 'w', encoding='utf-8') as log_file:
         for batch in setup.loader:
-            batch = _batch_to_device(batch, device)
+            temperature = temperature_guard() if temperature_guard else None
+            inputs = _model_inputs(batch, device)
             model.train()
             optimizer.zero_grad(set_to_none=True)
-            output = model(**_model_inputs(batch))
+            output = model(**inputs)
             output.loss.backward()
             if config.grad_clip > 0:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), config.grad_clip)
@@ -229,13 +240,16 @@ def train(config: TrainConfig) -> TrainResult:
                 last_worker = next(reversed(batch.stream_cursors))
                 setup.stream['next_worker'] = (last_worker + 1) % max(1, config.num_workers)
             final_loss = float(output.loss.detach().cpu())
-            final_accuracy = _accuracy_top1(output.logits.detach(), batch.labels)
+            final_accuracy = _accuracy_top1(output.logits.detach(), inputs['labels'])
+            if config.step_cooldown:
+                time.sleep(config.step_cooldown)
             should_log = steps % config.log_every == 0 or steps == start_step + 1 or steps == config.max_steps
             should_eval = setup.val_loader is not None and (
                 steps == start_step + 1 or steps % (config.eval_every or config.log_every) == 0
             )
             if should_eval:
-                final_val_loss, final_val_accuracy = _evaluate(model, setup.val_loader, device, config.val_batches)
+                final_val_loss, final_val_accuracy = _evaluate(
+                    model, setup.val_loader, device, config.val_batches, temperature_guard)
             if should_log or should_eval:
                 elapsed = max(time.perf_counter() - start, 1e-9)
                 event = {'step': steps, 'samples': samples_seen, 'loss': final_loss,
@@ -245,6 +259,8 @@ def train(config: TrainConfig) -> TrainResult:
                          'source_years': dict(Counter(_year(Path(s.split('#', 1)[0])) for s in batch.sources if s))}
                 if should_eval:
                     event.update(val_loss=final_val_loss, val_accuracy_top1=final_val_accuracy)
+                if temperature is not None:
+                    event['gpu_temp_before_step_c'] = temperature
                 log_file.write(json.dumps(event, ensure_ascii=False, separators=(',', ':')) + '\n')
                 log_file.flush()
                 print(f"step={steps} samples={samples_seen} loss={final_loss:.4f} acc={final_accuracy:.3f} "
@@ -365,22 +381,43 @@ def _year(path: Path) -> str:
     return next((s for s in reversed(path.parts[:-1]) if len(s) == 4 and s.isdigit()), path.parent.name)
 
 
-def _model_inputs(batch: PolicyBatch) -> dict:
-    return {name: getattr(batch, name) for name in ('input_ids', 'attention_mask', 'choice_positions',
-                                                 'action_positions', 'action_mask', 'labels')}
-
-
-def _batch_to_device(batch: PolicyBatch, device: torch.device) -> PolicyBatch:
-    return PolicyBatch(**{name: getattr(batch, name).to(device) for name in _model_inputs(batch)},
-                       decision_types=batch.decision_types, stream_cursors=batch.stream_cursors, sources=batch.sources)
+def _model_inputs(batch: PolicyBatch, device: torch.device) -> dict:
+    return dict(batch.policy_inputs(device), labels=batch.labels.to(device))
 
 
 def _accuracy_top1(logits: torch.Tensor, labels: torch.Tensor) -> float:
     return float((logits.argmax(-1) == labels).float().mean().cpu())
 
 
+def _temperature_guard(device: torch.device, limit: int | None) -> Callable[[], int] | None:
+    if limit is None:
+        return None
+    if device.type != 'cuda' or not 5 < limit < 100:
+        raise ValueError('gpu_temp_limit requires CUDA and a limit between 6 and 99 C')
+    uuid = torch.cuda.get_device_properties(device).uuid
+    command = ['nvidia-smi', '-i', f'GPU-{uuid}', '--query-gpu=temperature.gpu',
+               '--format=csv,noheader,nounits']
+
+    def read_temperature() -> int:
+        return int(subprocess.check_output(command, text=True, timeout=5).strip())
+
+    def wait_until_cool() -> int:
+        temperature = read_temperature()
+        if temperature >= limit:
+            resume_at = limit - 5
+            print(f'GPU temperature {temperature} C: waiting to cool to {resume_at} C', flush=True)
+            while temperature > resume_at:
+                time.sleep(10)
+                temperature = read_temperature()
+            print(f'GPU cooled to {temperature} C: resuming', flush=True)
+        return temperature
+
+    return wait_until_cool
+
+
 @torch.no_grad()
-def _evaluate(model, loader: DataLoader, device: torch.device, max_batches: int) -> tuple[float, float]:
+def _evaluate(model, loader: DataLoader, device: torch.device, max_batches: int,
+              temperature_guard: Callable[[], int] | None = None) -> tuple[float, float]:
     was_training = model.training
     model.eval()
     try:
@@ -390,10 +427,12 @@ def _evaluate(model, loader: DataLoader, device: torch.device, max_batches: int)
             batch = next(iterator, None)
             if batch is None:
                 break
-            batch = _batch_to_device(batch, device)
-            output = model(**_model_inputs(batch))
+            if temperature_guard:
+                temperature_guard()
+            inputs = _model_inputs(batch, device)
+            output = model(**inputs)
             losses.append(float(output.loss.cpu()))
-            accuracies.append(_accuracy_top1(output.logits, batch.labels))
+            accuracies.append(_accuracy_top1(output.logits, inputs['labels']))
         if not losses:
             raise RuntimeError('validation loader produced no batches')
         return sum(losses) / len(losses), sum(accuracies) / len(accuracies)

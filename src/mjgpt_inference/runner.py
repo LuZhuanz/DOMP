@@ -29,19 +29,21 @@ def read_jsonl(path: Path) -> list[dict]:
         return [json.loads(line) for line in f if line.strip()]
 
 
-def play_game_steps(agents, *, seed: int, mode: str, game_id: str, output_dir: Path, challenger_seat=None) -> dict:
+def play_game_steps(agents, *, seed: int, mode: str, game_id: str, output_dir: Path | None, challenger_seat=None, recorder=None) -> dict:
     from riichienv import ActionType, GameRule, RiichiEnv
     from .adapter import PlayerView
     from .policy import BaselineAgent
 
-    game_dir = output_dir / "games" / game_id
-    game_dir.mkdir(parents=True, exist_ok=False)
+    game_dir = output_dir / "games" / game_id if output_dir else None
+    if game_dir:
+        game_dir.mkdir(parents=True, exist_ok=False)
     env = RiichiEnv(game_mode=MODES[mode], rule=GameRule.default_tenhou(), seed=seed)
     views = [PlayerView(seat) for seat in range(4)]
     for seat, agent in enumerate(agents):
         if isinstance(agent, BaselineAgent):
             agent.reset(seed * 4 + seat)
     decisions: list[dict] = []
+    decision_count = 0
     pending: dict[int, tuple[int, dict]] = {}
     start = time.perf_counter()
     result = {"game_id": game_id, "seed": seed, "mode": mode, "agents": [a.name for a in agents],
@@ -63,26 +65,33 @@ def play_game_steps(agents, *, seed: int, mode: str, game_id: str, output_dir: P
                     raise RuntimeError(f"seat {seat} has an observation but no candidates")
                 prediction = yield (agents[seat], views[seat], obs, candidates, decision_type)
                 selected = candidates[prediction.index]
-                record = {
-                    "decision_id": len(decisions), "event_index": len(env.mjai_log) - 1,
-                    "actor": seat, "decision_type": decision_type, "agent": agents[seat].name,
-                    "input_text": prediction.input_text, "trimmed_river_entries": prediction.trimmed_river_entries,
-                    "candidates": [{"id": f"A{i}", "kind": c.action.kind, "text": c.action.text,
-                                    "probability": prediction.probabilities[i],
-                                    "logit": prediction.logits[i] if prediction.logits is not None else None}
-                                   for i, c in enumerate(candidates)],
-                    "selected_index": prediction.index, "selected_action": selected.action.text,
-                    "inference_ms": prediction.elapsed_ms, "applied": False, "applied_event_indices": [],
-                }
-                if prediction.training_data is not None:
-                    record["rl"] = prediction.training_data
-                decisions.append(record)
+                record = None
+                if recorder is not None:
+                    recorder.record(env, views[seat], prediction, decision_count)
+                if game_dir:
+                    record = {
+                        "decision_id": decision_count, "event_index": views[seat].event_index,
+                        "actor": seat, "decision_type": decision_type, "agent": agents[seat].name,
+                        "input_text": prediction.input_text, "trimmed_river_entries": prediction.trimmed_river_entries,
+                        "candidates": [{"id": f"A{i}", "kind": c.action.kind, "text": c.action.text,
+                                        "probability": prediction.probabilities[i],
+                                        "logit": prediction.logits[i] if prediction.logits is not None else None}
+                                       for i, c in enumerate(candidates)],
+                        "selected_index": prediction.index, "selected_action": selected.action.text,
+                        "inference_ms": prediction.elapsed_ms, "applied": False, "applied_event_indices": [],
+                    }
+                    if prediction.training_data is not None:
+                        record["rl"] = prediction.training_data
+                    decisions.append(record)
+                decision_count += 1
                 actions[seat] = selected.engine_action
                 records[seat] = (record, selected.action.kind)
                 if selected.followup_tile is not None:
                     pending[seat] = (selected.followup_tile, record)
-            before = len(env.mjai_log)
+            before = len(env.mjai_log) if game_dir else 0
             observations = env.step(actions)
+            if not game_dir:
+                continue
             new_events = env.mjai_log[before:]
             for seat, (record, kind) in records.items():
                 if kind == "PASS":
@@ -103,16 +112,17 @@ def play_game_steps(agents, *, seed: int, mode: str, game_id: str, output_dir: P
         result.update(status="failed", error=str(exc), traceback=traceback.format_exc())
     finally:
         events = list(env.mjai_log)
-        result.update(elapsed_seconds=time.perf_counter() - start, decisions=len(decisions),
+        result.update(elapsed_seconds=time.perf_counter() - start, decisions=decision_count,
                       inference_ms=sum(d["inference_ms"] for d in decisions),
                       trimmed_decisions=sum(d["trimmed_river_entries"] > 0 for d in decisions))
         # Names in the exported log identify the policies rather than anonymous seats.
         for event in events:
             if event["type"] == "start_game":
                 event["names"] = [a.name for a in agents]
-        write_jsonl(game_dir / "events.mjai.jsonl", events)
-        write_jsonl(game_dir / "decisions.jsonl", decisions)
-        result["rounds"] = round_results(events) if result["status"] == "complete" else []
+        if game_dir:
+            write_jsonl(game_dir / "events.mjai.jsonl", events)
+            write_jsonl(game_dir / "decisions.jsonl", decisions)
+            result["rounds"] = round_results(events) if result["status"] == "complete" else []
         if result["status"] == "complete":
             hands = sum(e["type"] == "start_kyoku" for e in events)
             result["seat_statistics"] = []
@@ -131,7 +141,12 @@ def play_game_steps(agents, *, seed: int, mode: str, game_id: str, output_dir: P
                         riichis.add(hand)
                 result["seat_statistics"].append(dict(hands=hands, wins=len(wins),
                                                        deal_ins=len(deal_ins), riichis=len(riichis)))
-        write_json(game_dir / "result.json", result)
+        if game_dir:
+            write_json(game_dir / "result.json", result)
+        if recorder is not None:
+            fields = ('bakaze', 'kyoku', 'honba', 'kyotaku', 'scores')
+            result['starts'] = [(i, {key: e[key] for key in fields})
+                                for i, e in enumerate(events) if e['type'] == 'start_kyoku']
     return result
 
 

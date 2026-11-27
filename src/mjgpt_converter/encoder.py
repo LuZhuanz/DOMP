@@ -17,6 +17,35 @@ def encode_state(
 ) -> tuple[str, list[dict]]:
     """Encode a visible decision state and numbered legal action table."""
     numbered = assign_ids(legal_actions)
+    lines = visible_lines(state, actor)
+    lines.extend(["", "<RIVERS>"])
+    lines.extend(state.river_line(p, actor) for p in player_order(actor))
+    lines.extend(decision_lines(actor, decision_type, trigger_actor, trigger_tile))
+    action_rows: list[dict] = []
+    for action_id, action in numbered:
+        lines.append(f"<{action_id}> {action.text} </{action_id}>")
+        action_rows.append({"id": action_id, "kind": action.kind, "text": action.text})
+    lines.extend(
+        [
+            "</LEGAL_ACTIONS>",
+            "",
+            "<CHOICE>",
+            f"<{choice_id}>",
+            "</CHOICE>",
+            "",
+            "<EXECUTE>",
+            execute,
+            "</EXECUTE>",
+            "",
+            "</DECISION>",
+            "<EOS>",
+        ]
+    )
+    return "\n".join(lines), action_rows
+
+
+
+def visible_lines(state, actor):
     lines: list[str] = [
         "<BOS>",
         f"<ROUND> {state.round_name()}",
@@ -46,31 +75,13 @@ def encode_state(
         "<MELDS>",
     ]
     lines.extend(state.visible_meld_line(p, actor) for p in player_order(actor))
-    lines.extend(["", "<RIVERS>"])
-    lines.extend(state.river_line(p, actor) for p in player_order(actor))
-    lines.extend(["", "<DECISION>", f"TYPE {decision_type}", "ACTOR SELF"])
+    return lines
+
+
+def decision_lines(actor, decision_type, trigger_actor, trigger_tile):
+    lines = ["", "<DECISION>", f"TYPE {decision_type}", "ACTOR SELF"]
     if trigger_actor is not None and trigger_tile is not None:
         lines.append(f"TRIGGER_ACTOR {rel_name(trigger_actor, actor)}")
         lines.append(f"TRIGGER_TILE {trigger_tile}")
     lines.extend(["", "<LEGAL_ACTIONS>"])
-    action_rows: list[dict] = []
-    for action_id, action in numbered:
-        lines.append(f"<{action_id}> {action.text} </{action_id}>")
-        action_rows.append({"id": action_id, "kind": action.kind, "text": action.text})
-    lines.extend(
-        [
-            "</LEGAL_ACTIONS>",
-            "",
-            "<CHOICE>",
-            f"<{choice_id}>",
-            "</CHOICE>",
-            "",
-            "<EXECUTE>",
-            execute,
-            "</EXECUTE>",
-            "",
-            "</DECISION>",
-            "<EOS>",
-        ]
-    )
-    return "\n".join(lines), action_rows
+    return lines

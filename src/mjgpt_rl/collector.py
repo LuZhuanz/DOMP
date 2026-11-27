@@ -9,17 +9,19 @@ import torch
 
 from mjgpt_training.collator import PolicyCollator
 from mjgpt_training.tokenizer import encode_sample
-from .model import model_inputs
+from .model import autocast, model_inputs
 from .trajectory import Decision, Episode, assign_rewards
 
 
 class RolloutAgent:
-    def __init__(self, model, vocab, reference, *, seed, version, sampling=True, name='learner'):
+    def __init__(self, model, vocab, reference, *, seed, version, sampling=True, name='learner', precision='fp32'):
         self.model, self.vocab, self.reference = model, vocab, reference
         self.version, self.sampling, self.name = version, sampling, name
+        self.policy = getattr(model, 'policy', model)
+        self.precision = precision
         self.generator = torch.Generator(device='cpu').manual_seed(seed)
         self.collator = PolicyCollator(pad_id=vocab.pad_id,
-                                      max_length=model.policy.config.max_position_embeddings)
+                                      max_length=self.policy.config.max_position_embeddings)
         self.metadata = dict(kind='rl', version=version, sampling=sampling)
 
     def predict(self, view, obs, candidates, decision_type):
@@ -35,14 +37,15 @@ class RolloutAgent:
         started = time.perf_counter()
         for item, view, obs, candidates, kind in requests:
             sample, trimmed = view.sample(kind, candidates, item.vocab,
-                                          item.model.policy.config.max_position_embeddings)
+                                          item.policy.config.max_position_embeddings)
             encoded.append(encode_sample(sample, item.vocab))
             texts.append(sample.input_text)
             trims.append(trimmed)
         batch = agent.collator(encoded)
         inputs = model_inputs(batch, device)
         agent.model.eval()
-        output = agent.model(**inputs)
+        with autocast(agent.precision):
+            output = agent.model(**inputs)
         reference = None
         if agent.reference is not None:
             agent.reference.eval()
@@ -56,10 +59,12 @@ class RolloutAgent:
             probs = logp.exp().cpu()
             choice = int(torch.multinomial(probs, 1, generator=item.generator)) if item.sampling else int(logits.argmax())
             ref = reference[i, :len(candidates)].log_softmax(-1) if reference is not None else logp
-            data = dict(input_ids=sample.input_ids, choice_position=sample.choice_position,
-                        action_positions=sample.action_positions, action=choice,
-                        old_log_probs=logp.cpu().tolist(), reference_log_probs=ref.cpu().tolist(),
-                        old_value=float(output.values[i]), policy_version=item.version)
+            data = None
+            if hasattr(output, 'values'):
+                data = dict(input_ids=sample.input_ids, choice_position=sample.choice_position,
+                            action_positions=sample.action_positions, action=choice,
+                            old_log_probs=logp.cpu().tolist(), reference_log_probs=ref.cpu().tolist(),
+                            old_value=float(output.values[i]), policy_version=item.version)
             predictions.append(Prediction(choice, probs.tolist(), logits.cpu().tolist(), texts[i], trims[i],
                                            (time.perf_counter() - started) * 1000 / len(requests), data))
         return predictions
@@ -110,6 +115,9 @@ class CollectionConfig:
     min_games: int = 64
     min_decisions: int = 8192
     max_games: int = 512
+    env_workers: int = 0
+    envs_per_worker: int = 20
+    offline_batch: int = 128
     parallel_envs: int = 8
     inference_batch: int = 16
     max_seconds: float = 1800.

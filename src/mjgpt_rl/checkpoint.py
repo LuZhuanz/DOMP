@@ -8,7 +8,7 @@ import shutil
 import torch
 from mjgpt_training.model import MahjongPolicyModel, ModelConfig
 from mjgpt_training.tokenizer import MahjongVocab
-from .model import MahjongActorCritic
+from .model import CriticConfig, MahjongActorCritic
 
 
 def write_json(path, value):
@@ -18,28 +18,32 @@ def write_json(path, value):
     temporary.replace(path)
 
 
-def load_actor(directory, *, device='cpu'):
+def load_policy(directory, step=None, *, device='cpu'):
     directory = Path(directory)
-    config = ModelConfig(**json.loads((directory / 'model_config.json').read_text()))
+    prefix = directory / 'checkpoints' / f'step_{step}_' if step is not None else None
+    def path(name):
+        return Path(str(prefix) + name) if prefix else directory / name
+    config = ModelConfig(**json.loads(path('model_config.json').read_text()))
     vocab = MahjongVocab.load(directory / 'vocab.json')
     policy = MahjongPolicyModel(config)
-    policy.load_state_dict(torch.load(directory / 'model.pt', map_location='cpu', weights_only=True))
-    model = MahjongActorCritic(policy).to(device).eval()
+    policy.load_state_dict(torch.load(path('model.pt'), map_location='cpu', weights_only=True))
+    return policy.to(device).eval(), vocab
+
+
+def load_actor(directory, *, device='cpu'):
+    directory = Path(directory)
+    policy, vocab = load_policy(directory)
+    critic_path = directory / 'critic_config.json'
+    critic = CriticConfig(**json.loads(critic_path.read_text())) if critic_path.exists() else None
+    model = MahjongActorCritic(policy, critic).to(device).eval()
     if (directory / 'value_head.pt').exists():
         model.value_head.load_state_dict(torch.load(directory / 'value_head.pt', map_location='cpu', weights_only=True))
     return model, vocab
 
 
-def load_sft(directory, step=None, *, device='cpu'):
-    directory = Path(directory)
-    if step is None:
-        return load_actor(directory, device=device)
-    prefix = directory / 'checkpoints' / f'step_{step}_'
-    config = ModelConfig(**json.loads(Path(str(prefix) + 'model_config.json').read_text()))
-    vocab = MahjongVocab.load(directory / 'vocab.json')
-    policy = MahjongPolicyModel(config)
-    policy.load_state_dict(torch.load(str(prefix) + 'model.pt', map_location='cpu', weights_only=True))
-    return MahjongActorCritic(policy).to(device).eval(), vocab
+def load_sft(directory, step=None, *, device='cpu', critic=None, precision='fp32'):
+    policy, vocab = load_policy(directory, step)
+    return MahjongActorCritic(policy, critic, precision).to(device).eval(), vocab
 
 
 def save_checkpoint(root, model, vocab, optimizer, state, config, generator, *, best=False):
@@ -61,6 +65,7 @@ def save_checkpoint(root, model, vocab, optimizer, state, config, generator, *, 
                     cuda_rng=torch.cuda.get_rng_state_all() if torch.cuda.is_available() else [],
                     update_rng=generator.get_state()), pending / 'runtime.pt')
     write_json(pending / 'model_config.json', asdict(model.policy.config))
+    write_json(pending / 'critic_config.json', asdict(model.critic_config))
     vocab.save(pending / 'vocab.json')
     write_json(pending / 'rl_config.json', config)
     write_json(pending / 'rl_state.json', state)

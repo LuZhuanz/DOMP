@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 
 try:
@@ -70,19 +69,17 @@ if torch is not None:
 
 
     class RotaryEmbedding(nn.Module):
-        def __init__(self, head_dim: int, base: float) -> None:
+        def __init__(self, head_dim: int, base: float, max_length: int = 512) -> None:
             super().__init__()
             if head_dim % 2 != 0:
                 raise ValueError("RoPE requires an even head_dim")
             inv_freq = 1.0 / (base ** (torch.arange(0, head_dim, 2).float() / head_dim))
-            self.register_buffer("inv_freq", inv_freq, persistent=False)
+            freqs = torch.outer(torch.arange(max_length).float(), inv_freq)
+            self.register_buffer("cos", freqs.cos()[None, None], persistent=False)
+            self.register_buffer("sin", freqs.sin()[None, None], persistent=False)
 
         def forward(self, seq_len: int, *, device: torch.device, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
-            positions = torch.arange(seq_len, device=device, dtype=self.inv_freq.dtype)
-            freqs = torch.outer(positions, self.inv_freq.to(device))
-            cos = freqs.cos().to(dtype).view(1, 1, seq_len, -1)
-            sin = freqs.sin().to(dtype).view(1, 1, seq_len, -1)
-            return cos, sin
+            return self.cos[:, :, :seq_len].to(device=device, dtype=dtype), self.sin[:, :, :seq_len].to(device=device, dtype=dtype)
 
 
     def _apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
@@ -99,7 +96,7 @@ if torch is not None:
                 raise ValueError("hidden_size must be divisible by n_heads")
             self.n_heads = config.n_heads
             self.head_dim = config.hidden_size // config.n_heads
-            self.rope = RotaryEmbedding(self.head_dim, config.rope_base)
+            self.rope = RotaryEmbedding(self.head_dim, config.rope_base, config.max_position_embeddings)
             self.qkv = nn.Linear(config.hidden_size, 3 * config.hidden_size, bias=False)
             self.out = nn.Linear(config.hidden_size, config.hidden_size, bias=False)
             self.dropout = nn.Dropout(config.dropout)
@@ -115,14 +112,11 @@ if torch is not None:
             q = _apply_rope(q, cos, sin)
             k = _apply_rope(k, cos, sin)
 
-            scores = q @ k.transpose(-2, -1) / math.sqrt(self.head_dim)
-            causal = torch.ones((seq_len, seq_len), dtype=torch.bool, device=x.device).tril()
-            scores = scores.masked_fill(~causal.view(1, 1, seq_len, seq_len), torch.finfo(scores.dtype).min)
-            key_mask = attention_mask.view(batch, 1, 1, seq_len)
-            scores = scores.masked_fill(~key_mask, torch.finfo(scores.dtype).min)
-            weights = F.softmax(scores, dim=-1)
-            weights = self.dropout(weights)
-            y = weights @ v
+            if attention_mask is not None and attention_mask.ndim == 2:
+                causal = torch.ones(seq_len, seq_len, dtype=torch.bool, device=x.device).tril()
+                attention_mask = causal & attention_mask[:, None, None, :]
+            y = F.scaled_dot_product_attention(q, k, v, attn_mask=attention_mask,
+                    is_causal=attention_mask is None, dropout_p=self.dropout.p if self.training else 0.)
             y = y.transpose(1, 2).contiguous().view(batch, seq_len, hidden_size)
             return self.dropout(self.out(y))
 
@@ -161,7 +155,7 @@ if torch is not None:
         def forward(
             self,
             input_ids: torch.LongTensor,
-            attention_mask: torch.BoolTensor,
+            attention_mask: torch.BoolTensor | None,
             choice_positions: torch.LongTensor,
             action_positions: torch.LongTensor,
             action_mask: torch.BoolTensor,
@@ -182,6 +176,10 @@ if torch is not None:
                 raise ValueError("input sequence exceeds max_position_embeddings")
             hidden = self.token_embedding(input_ids)
             hidden = self.dropout(hidden)
+            # Collated right-padded inputs use causal SDPA. Honor explicit masks entirely on-device.
+            if attention_mask is not None:
+                causal = torch.ones(seq_len, seq_len, dtype=torch.bool, device=hidden.device).tril()
+                attention_mask = causal & attention_mask[:, None, None, :]
             for block in self.blocks:
                 hidden = block(hidden, attention_mask)
             hidden = self.norm(hidden)

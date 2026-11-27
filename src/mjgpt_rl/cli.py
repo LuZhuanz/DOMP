@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import asdict
 import json
 from pathlib import Path
 
@@ -10,7 +9,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description='Local GRP and PPO tools; no automatic training.')
     sub = parser.add_subparsers(dest='command', required=True)
     data = sub.add_parser('prepare-grp', help='extract and split full games; no optimizer updates')
-    data.add_argument('--manifest', type=Path, required=True)
+    data.add_argument('--manifest', '--dataset', type=Path, default=Path('dataset'))
+    data.add_argument('--sample-games', type=int, default=50000)
+    data.add_argument('--workers', type=int, default=4)
     data.add_argument('--exclude', type=Path)
     data.add_argument('--output-dir', type=Path, required=True)
     data.add_argument('--validation-fraction', type=float, default=.1)
@@ -39,14 +40,15 @@ def main(argv=None):
     evaluation = sub.add_parser('eval', help='fixed-opponent argmax evaluation')
     evaluation.add_argument('--checkpoint', type=Path, required=True)
     evaluation.add_argument('--config', type=Path, required=True)
-    evaluation.add_argument('--seeds', type=Path, required=True, help='JSON array of seeds')
+    evaluation.add_argument('--seeds', type=Path, help='JSON seed list (defaults to the configured split)')
     evaluation.add_argument('--output-dir', type=Path, required=True)
     evaluation.add_argument('--confirmation', action='store_true', help='one-time held-out comparison')
     args = parser.parse_args(argv)
     if args.command == 'prepare-grp':
         from .grp_data import prepare_data
         result = prepare_data(args.manifest, args.output_dir, exclude=args.exclude,
-                              validation_fraction=args.validation_fraction, seed=args.seed)
+                              validation_fraction=args.validation_fraction, seed=args.seed,
+                              sample_games=args.sample_games, workers=args.workers)
     elif args.command == 'train-grp':
         from .grp_data import train_grp
         result = str(train_grp(args.data_dir, args.output_dir, epochs=args.epochs,
@@ -70,13 +72,20 @@ def main(argv=None):
             from .train import train
             result = str(train(config, resume=args.resume))
         else:
-            from .checkpoint import load_actor, load_sft, write_json
+            from .checkpoint import load_policy, write_json
+            from .model import resolve_precision
             from .evaluate import evaluate_checkpoint, paired_bootstrap
-            seeds = json.loads(args.seeds.read_text())
+            start, count = ((config.confirmation_seed_start, config.confirmation_seed_count) if args.confirmation
+                            else (config.development_seed_start, config.development_seed_count))
+            seeds = json.loads(args.seeds.read_text()) if args.seeds else list(range(start, start + count))
             if not seeds or len(set(seeds)) != len(seeds):
                 raise ValueError('seeds must be a nonempty distinct list')
-            model, vocab = load_actor(args.checkpoint, device=config.device)
-            sft, reference_vocab = load_sft(Path(config.sft_run), config.sft_step, device=config.device)
+            held_out = range(config.confirmation_seed_start, config.confirmation_seed_start + config.confirmation_seed_count)
+            if config.collection.env_workers and not args.confirmation and any(seed in held_out for seed in seeds):
+                raise ValueError('use --confirmation for held-out seeds')
+            precision = resolve_precision(config.device, config.precision)
+            model, vocab = load_policy(args.checkpoint, device=config.device)
+            reference, reference_vocab = load_policy(config.sft_run, config.sft_step, device=config.device)
             if vocab.id_to_token != reference_vocab.id_to_token:
                 raise ValueError('evaluation policy vocabularies differ')
             if args.confirmation:
@@ -90,15 +99,15 @@ def main(argv=None):
                 marker = Path(config.output_dir) / 'confirmation_started.json'
                 with marker.open('x') as stream:
                     json.dump(dict(checkpoint=str(args.checkpoint.resolve()), seeds=seeds), stream)
-            rows, result = evaluate_checkpoint(model, vocab, sft.policy, seeds=seeds,
+            rows, result = evaluate_checkpoint(model, vocab, reference, seeds=seeds,
                   output_dir=args.output_dir, parallel_envs=config.collection.parallel_envs,
                   inference_batch=config.collection.inference_batch,
-                  replay_limit=config.collection.keep_replays)
+                  replay_limit=config.collection.keep_replays, collection=config.collection, precision=precision)
             if args.confirmation:
-                baseline_rows, baseline = evaluate_checkpoint(sft, reference_vocab, sft.policy, seeds=seeds,
+                baseline_rows, baseline = evaluate_checkpoint(reference, reference_vocab, reference, seeds=seeds,
                    output_dir=args.output_dir / 'sft_baseline', parallel_envs=config.collection.parallel_envs,
                    inference_batch=config.collection.inference_batch,
-                   replay_limit=config.collection.keep_replays)
+                   replay_limit=config.collection.keep_replays, collection=config.collection, precision=precision)
                 result['paired_vs_sft'] = paired_bootstrap(rows, baseline_rows)
                 write_json(args.output_dir / 'confirmation.json', result)
     print(json.dumps(result, ensure_ascii=False, indent=2))

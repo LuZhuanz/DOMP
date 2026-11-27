@@ -1,0 +1,77 @@
+{
+  "sft_run": "out/train/base_all_years_shuffled_stage1",
+  "sft_step": 340000,
+  "grp_checkpoint": "out/rl/grp-model-50k/best.pt",
+  "output_dir": "out/rl/v2_base_340k_privileged",
+  "reward_mode": "grp",
+  "device": "cuda",
+  "precision": "auto",
+  "seed": 43,
+  "max_rounds": null,
+  "wall_seconds": null,
+  "gamma": 1.0,
+  "gae_lambda": 0.95,
+  "critic": {
+    "mode": "detached_privileged",
+    "oracle_dim": 288,
+    "oracle_hidden": 256,
+    "mlp_hidden": 512,
+    "warmup_epochs": 5,
+    "warmup_lr": 0.001,
+    "warmup_min_games": 256
+  },
+  "opponents": {
+    "selfplay_4seat_ratio": 0.6,
+    "sft_ratio": 0.2,
+    "history_ratio": 0.2,
+    "non_selfplay_learner_seats": 2,
+    "history_pool_size": 10,
+    "pfsp_power": 2.0
+  },
+  "collection": {
+    "min_games": 256,
+    "min_decisions": 100000,
+    "max_games": 1024,
+    "env_workers": 4,
+    "envs_per_worker": 20,
+    "inference_batch": 96,
+    "offline_batch": 128,
+    "keep_replays": 8
+  },
+  "ppo": {
+    "epochs": 2,
+    "minibatch_size": 128,
+    "microbatch_size": 16,
+    "policy_lr": 0.00001,
+    "critic_lr": 0.0003,
+    "weight_decay": 0.01,
+    "clip_epsilon": 0.2,
+    "value_weight": 0.5,
+    "reference_weight": 0.015,
+    "adaptive_ref_kl": true,
+    "ref_kl_low": 0.02,
+    "ref_kl_high": 0.20,
+    "entropy_weight": 0.003,
+    "max_grad_norm": 1.0,
+    "target_kl": 0.02
+  },
+  "sft_aux": {
+    "enabled": true,
+    "inputs": ["dataset/2018", "dataset/2019", "dataset/2020", "dataset/2021", "dataset/2022", "dataset/2023", "dataset/2024"],
+    "exclude_manifest": "out/val_manifest_70files.txt",
+    "weight": 0.03,
+    "batch_size": 8,
+    "every_optimizer_steps": 2,
+    "shuffle_buffer_size": 2048
+  },
+  "evaluation": {
+    "fast_every_rounds": 4,
+    "fast_seed_count": 30,
+    "full_every_rounds": 12,
+    "full_seed_count": 100,
+    "milestone_every_rounds": 10,
+    "development_seed_start": 2000000,
+    "confirmation_seed_start": 3000000,
+    "confirmation_seed_count": 200
+  }
+}

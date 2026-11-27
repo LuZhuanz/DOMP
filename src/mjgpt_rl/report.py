@@ -59,16 +59,19 @@ def render_evaluation(directory, results, summary):
 
 def render_training(root):
     logs = [json.loads(s) for s in (root / 'train.log.jsonl').read_text().splitlines()]
-    points = [(r['round'], r['evaluation']['average_rank']) for r in logs if 'evaluation' in r]
-    if points:
-        max_round = max(x for x, _ in points) or 1
-        coords = ' '.join(f'{30 + x / max_round * 540:.1f},{30 + (y - 1) / 3 * 240:.1f}' for x, y in points)
-        chart = ('<p>开发平均顺位（纵轴 1—4，越靠上越好；横轴为完成轮次）</p>'
-                 f'<svg viewBox="0 0 620 310" width="620"><text x="5" y="35" fill="white">1</text>'
-                 f'<text x="5" y="275" fill="white">4</text><polyline points="{coords}" '
-                 'stroke="#72dbc8" fill="none" stroke-width="3"/></svg>')
-    else:
-        chart = ''
+    max_round = max((r['round'] for r in logs), default=1) or 1
+    curves = []
+    for metric, color in [('fast_evaluation', '#ffcd80'), ('evaluation', '#72dbc8')]:
+        points = [(r['round'], r[metric]['average_rank']) for r in logs if metric in r]
+        if points:
+            coords = ' '.join(f'{30 + x / max_round * 540:.1f},{30 + (y - 1) / 3 * 240:.1f}' for x, y in points)
+            curves.append(f'<polyline points="{coords}" stroke="{color}" fill="none" stroke-width="3"/>')
+    chart = ''
+    if curves:
+        chart = ('<p>开发平均顺位（1—4，越低越好） · <span style="color:#72dbc8">精评</span>'
+                 ' · <span style="color:#ffcd80">快评</span></p>'
+                 '<svg viewBox="0 0 620 310" width="620"><text x="5" y="35" fill="white">1</text>'
+                 '<text x="5" y="275" fill="white">4</text>' + ''.join(curves) + '</svg>')
     links = ('<li><a href="replays/index.html">最近一轮 GRP 奖励与回放</a></li>'
              if (root / 'replays/index.html').exists() else '')
     links += ''.join(f'<li><a href="{html.escape(str(p.relative_to(root)))}/index.html">'

@@ -1,12 +1,17 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from collections import defaultdict
+from contextlib import ExitStack
+from itertools import islice
+import multiprocessing as mp
 import json
 from pathlib import Path
 import random
 import torch
 from torch.nn import functional as F
 from mjgpt_converter.io import read_events
+from .data_sources import excluded_games
 from .grp import GlobalRewardPredictor, PERMUTATIONS, round_feature
 
 
@@ -62,30 +67,67 @@ def extract_game(events, source='', *, final_scores=None, final_ranks=None):
     return GRPGame(source, features, [final_ranks[p] - 1 for p in seat_order])
 
 
+def _parse_game(path):
+    try:
+        return extract_game(read_events(Path(path)), path), None
+    except (ValueError, KeyError) as error:
+        return None, dict(source=path, reason=str(error))
+
+
 def prepare_data(manifest: Path, output: Path, *, exclude: Path | None = None,
-                 validation_fraction=.1, seed=43):
-    if output.exists():
-        raise FileExistsError(output)
+                 validation_fraction=.1, seed=43, sample_games=50000, workers=1):
+    excluded = excluded_games(exclude)
+    if manifest.is_dir():
+        paths = manifest.absolute().rglob('*.mjson')
+    else:
+        paths = {Path(s.strip()).resolve() for s in manifest.read_text().splitlines() if s.strip()}
+    groups = defaultdict(list)
+    for path in paths:
+        if path.name not in excluded:
+            year = next((s for s in reversed(path.parts[:-1]) if len(s) == 4 and s.isdigit()), '')
+            groups[year].append(str(path))
+    rng = random.Random(seed)
+    for group in groups.values():
+        group.sort()
+        rng.shuffle(group)
+    def balanced_paths():
+        while groups:
+            years = sorted(groups)
+            rng.shuffle(years)
+            for year in years:
+                yield groups[year].pop()
+                if not groups[year]:
+                    del groups[year]
+
+    target = min(sample_games, sum(map(len, groups.values())))
+    if target < 2 or workers < 1 or not 0 < validation_fraction < 1:
+        raise ValueError('need two games, positive workers and a validation fraction between zero and one')
+    val_count = min(target - 1, max(1, round(target * validation_fraction)))
+    validation = set(rng.sample(range(target), val_count))
     output.mkdir(parents=True)
-    files = [str(Path(s.strip()).resolve()) for s in manifest.read_text().splitlines() if s.strip()]
-    excluded = {str(Path(s.strip()).resolve()) for s in exclude.read_text().splitlines() if s.strip()} if exclude else set()
-    files = sorted(set(files) - excluded)
-    if len(files) < 2 or not 0 < validation_fraction < 1:
-        raise ValueError('need at least two files and a validation fraction between zero and one')
-    random.Random(seed).shuffle(files)
-    count = min(len(files) - 1, max(1, round(len(files) * validation_fraction)))
     report = dict(seed=seed, excluded=len(excluded), training_games=0, validation_games=0, rejected=[])
-    for split, paths in [('validation', files[:count]), ('training', files[count:])]:
-        (output / f'{split}_files.txt').write_text(''.join(p + '\n' for p in paths))
-        with (output / f'{split}.jsonl').open('w') as target:
-            for path in paths:
-                try:
-                    game = extract_game(read_events(Path(path)), path)
-                except (ValueError, KeyError) as error:
-                    report['rejected'].append(dict(source=path, reason=str(error)))
+    with ExitStack() as stack:
+        pool = stack.enter_context(mp.get_context('spawn').Pool(workers)) if workers > 1 else None
+        logs = {split: (stack.enter_context((output / f'{split}.jsonl').open('w')),
+                        stack.enter_context((output / f'{split}_files.txt').open('w')))
+                for split in ('training', 'validation')}
+        selected = balanced_paths()
+        accepted = 0
+        while accepted < target:
+            batch = list(islice(selected, min(2048, target - accepted)))
+            if not batch:
+                break
+            games = pool.imap(_parse_game, batch, chunksize=16) if pool else map(_parse_game, batch)
+            for game, rejected in games:
+                if rejected:
+                    report['rejected'].append(rejected)
                     continue
-                target.write(json.dumps(game.__dict__) + '\n')
+                split = 'validation' if accepted in validation else 'training'
+                stream, manifest_out = logs[split]
+                stream.write(json.dumps(game.__dict__) + '\n')
+                manifest_out.write(game.source + '\n')
                 report[f'{split}_games'] += 1
+                accepted += 1
     (output / 'prepare.json').write_text(json.dumps(report, indent=2))
     if not report['training_games'] or not report['validation_games']:
         raise ValueError('no usable games in a split; inspect prepare.json')

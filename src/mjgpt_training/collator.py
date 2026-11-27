@@ -23,6 +23,12 @@ class PolicyBatch:
     stream_cursors: dict[int, dict] = field(default_factory=dict)
     sources: list[str | None] = field(default_factory=list)
 
+    def policy_inputs(self, device=None):
+        # Every choice and legal action precedes the right padding in a collated sample.
+        return dict(input_ids=self.input_ids.to(device), choice_positions=self.choice_positions.to(device),
+                    action_positions=self.action_positions.to(device), action_mask=self.action_mask.to(device),
+                    attention_mask=None)
+
 
 class PolicyCollator:
     """Pad tokenized policy samples into tensors for dynamic action scoring."""
