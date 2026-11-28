@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import json
+import math
 import random
 import shutil
 import subprocess
 import time
 from collections import Counter
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Callable, Literal
@@ -34,10 +36,14 @@ class TrainConfig:
     batch_size: int = 4
     max_steps: int = 20
     lr: float | None = None
+    lr_schedule: str = 'constant'
+    min_lr: float | None = None
+    lr_warmup_steps: int = 0
     weight_decay: float = 0.1
     grad_clip: float = 1.0
     num_workers: int = 0
     device: str = 'auto'
+    precision: str = 'fp32'
     seed: int = 42
     log_every: int = 1
     limit_files: int | None = None
@@ -82,6 +88,8 @@ class TrainingSetup:
     stream: dict
     steps: int
     samples: int
+    precision: str
+    lr_schedule: dict
 
 
 def _sampler_settings(config: TrainConfig) -> dict:
@@ -102,6 +110,12 @@ def _setup(config: TrainConfig) -> TrainingSetup:
         raise ValueError('eval_every and save_every must be nonnegative')
     if not 0 <= config.step_cooldown < float('inf'):
         raise ValueError('step_cooldown must be finite and nonnegative')
+    if config.lr_schedule not in ('constant', 'cosine'):
+        raise ValueError(f'unknown lr_schedule: {config.lr_schedule}')
+    if config.lr_warmup_steps < 0:
+        raise ValueError('lr_warmup_steps must be nonnegative')
+    if config.min_lr is not None and config.min_lr < 0:
+        raise ValueError('min_lr must be nonnegative')
     if config.balance_years and not config.shuffle_files:
         raise ValueError('balance_years requires shuffle_files')
     if config.data_format != 'mjson' and (config.balance_years or config.shuffle_buffer_size):
@@ -134,6 +148,7 @@ def _setup(config: TrainConfig) -> TrainingSetup:
                                           max_position_embeddings=config.max_length)
     _set_seed(config.seed)
     device = _resolve_device(config.device)
+    precision = _resolve_precision(device, config.precision)
     model = MahjongPolicyModel(model_config).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=config.lr if config.lr is not None else 3e-4,
                                   weight_decay=config.weight_decay)
@@ -143,10 +158,17 @@ def _setup(config: TrainConfig) -> TrainingSetup:
         if config.lr is not None:
             for group in optimizer.param_groups:
                 group['lr'] = config.lr
+    base_lr = float(config.lr if config.lr is not None else optimizer.param_groups[0]['lr'])
+    lr_schedule = _init_lr_schedule(config, start_step=steps, base_lr=base_lr, saved=saved.get('lr_schedule'))
+    if lr_schedule['schedule'] == 'cosine':
+        next_lr = _scheduled_lr(lr_schedule, steps)
+        for group in optimizer.param_groups:
+            group['lr'] = next_lr
     config.output_dir.mkdir(parents=True, exist_ok=True)
     files, val_files, stream = _prepare_inputs(config, saved.get('data_stream'))
     vocab.save(config.output_dir / 'vocab.json')
-    config = replace(config, lr=optimizer.param_groups[0]['lr'])
+    config = replace(config, lr=lr_schedule['peak_lr'],
+                     min_lr=lr_schedule.get('min_lr', config.min_lr))
     dataset = _build_dataset(config, vocab, files, stream=stream, training=True)
     loader = DataLoader(dataset, batch_size=config.batch_size,
                         collate_fn=PolicyCollator(pad_id=vocab.pad_id, max_length=config.max_length),
@@ -160,7 +182,8 @@ def _setup(config: TrainConfig) -> TrainingSetup:
     # Iterator construction uses its own generator, so restoring dropout RNG remains exact.
     if checkpoint and not config.reset_data_stream:
         restore_rng(checkpoint)
-    return TrainingSetup(config, checkpoint, model_config, model, optimizer, loader, val_loader, stream, steps, samples)
+    return TrainingSetup(config, checkpoint, model_config, model, optimizer, loader, val_loader,
+                         stream, steps, samples, precision, lr_schedule)
 
 
 def prepare_training(config: TrainConfig) -> dict:
@@ -180,7 +203,8 @@ def prepare_training(config: TrainConfig) -> dict:
             if temperature_guard:
                 temperature_guard()
             preview.extend(batch.sources)
-            output = setup.model(**_model_inputs(batch, device))
+            with _autocast(setup.precision):
+                output = setup.model(**_model_inputs(batch, device))
             losses.append(float(output.loss.cpu()))
     del iterator
     if not losses:
@@ -193,7 +217,8 @@ def prepare_training(config: TrainConfig) -> dict:
         'checkpoint': str(setup.checkpoint.path('model.pt').resolve()) if setup.checkpoint else None,
         'start_step': setup.steps, 'target_step': config.max_steps, 'additional_steps': config.max_steps - setup.steps,
         'samples_at_checkpoint': setup.samples, 'model_config': asdict(setup.model_config),
-        'learning_rate': setup.optimizer.param_groups[0]['lr'], 'training_files': len(files),
+        'learning_rate': setup.optimizer.param_groups[0]['lr'], 'lr_schedule': setup.lr_schedule,
+        'precision': setup.precision, 'training_files': len(files),
         'validation_files': len(_read_file_list(Path(setup.stream['validation_files']))) if setup.stream['validation_files'] else 0,
         'files_by_year': dict(sorted(years.items())), 'file_order_preview': [str(p) for p in ordered[:56]],
         'batch_sources': preview, 'preview_losses': losses, 'sampler_settings': setup.stream['settings'],
@@ -225,10 +250,15 @@ def train(config: TrainConfig) -> TrainResult:
     with log_path.open('a' if config.resume else 'w', encoding='utf-8') as log_file:
         for batch in setup.loader:
             temperature = temperature_guard() if temperature_guard else None
+            if setup.lr_schedule['schedule'] == 'cosine':
+                current_lr = _scheduled_lr(setup.lr_schedule, steps)
+                for group in optimizer.param_groups:
+                    group['lr'] = current_lr
             inputs = _model_inputs(batch, device)
             model.train()
             optimizer.zero_grad(set_to_none=True)
-            output = model(**inputs)
+            with _autocast(setup.precision):
+                output = model(**inputs)
             output.loss.backward()
             if config.grad_clip > 0:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), config.grad_clip)
@@ -249,13 +279,14 @@ def train(config: TrainConfig) -> TrainResult:
             )
             if should_eval:
                 final_val_loss, final_val_accuracy = _evaluate(
-                    model, setup.val_loader, device, config.val_batches, temperature_guard)
+                    model, setup.val_loader, device, config.val_batches, temperature_guard, setup.precision)
             if should_log or should_eval:
                 elapsed = max(time.perf_counter() - start, 1e-9)
                 event = {'step': steps, 'samples': samples_seen, 'loss': final_loss,
                          'accuracy_top1': final_accuracy, 'samples_per_sec': (samples_seen - start_samples) / elapsed,
                          'session_steps': steps - start_step, 'session_samples': samples_seen - start_samples,
                          'learning_rate': optimizer.param_groups[0]['lr'], 'device': str(device),
+                         'precision': setup.precision,
                          'source_years': dict(Counter(_year(Path(s.split('#', 1)[0])) for s in batch.sources if s))}
                 if should_eval:
                     event.update(val_loss=final_val_loss, val_accuracy_top1=final_val_accuracy)
@@ -280,7 +311,7 @@ def train(config: TrainConfig) -> TrainResult:
 
 def _train_state(setup: TrainingSetup, steps: int, samples: int) -> dict:
     return {'steps': steps, 'samples': samples, 'train_config': _jsonable_train_config(setup.config),
-            'data_stream': setup.stream,
+            'data_stream': setup.stream, 'lr_schedule': setup.lr_schedule, 'precision': setup.precision,
             'resumed_from': str(setup.checkpoint.path('model.pt').resolve()) if setup.checkpoint else None}
 
 
@@ -417,7 +448,7 @@ def _temperature_guard(device: torch.device, limit: int | None) -> Callable[[], 
 
 @torch.no_grad()
 def _evaluate(model, loader: DataLoader, device: torch.device, max_batches: int,
-              temperature_guard: Callable[[], int] | None = None) -> tuple[float, float]:
+              temperature_guard: Callable[[], int] | None = None, precision: str = 'fp32') -> tuple[float, float]:
     was_training = model.training
     model.eval()
     try:
@@ -430,7 +461,8 @@ def _evaluate(model, loader: DataLoader, device: torch.device, max_batches: int,
             if temperature_guard:
                 temperature_guard()
             inputs = _model_inputs(batch, device)
-            output = model(**inputs)
+            with _autocast(precision):
+                output = model(**inputs)
             losses.append(float(output.loss.cpu()))
             accuracies.append(_accuracy_top1(output.logits, inputs['labels']))
         if not losses:
@@ -446,6 +478,68 @@ def _resolve_device(device: str) -> torch.device:
     if device == 'cuda' and not torch.cuda.is_available():
         raise RuntimeError('CUDA requested but unavailable')
     return torch.device(device)
+
+
+def _resolve_precision(device: torch.device, requested: str) -> str:
+    if requested not in ('auto', 'fp32', 'bf16'):
+        raise ValueError(f'unknown precision: {requested}')
+    supported = device.type == 'cuda' and torch.cuda.get_device_capability(device)[0] >= 8
+    if requested == 'bf16' and not supported:
+        raise ValueError('bf16 requires an Ampere or newer CUDA device')
+    bf16 = supported and requested != 'fp32'
+    if device.type == 'cuda':
+        torch.backends.cuda.matmul.allow_tf32 = bf16
+    return 'bf16' if bf16 else 'fp32'
+
+
+def _autocast(precision: str):
+    return torch.autocast('cuda', dtype=torch.bfloat16) if precision == 'bf16' else nullcontext()
+
+
+def _init_lr_schedule(config: TrainConfig, *, start_step: int, base_lr: float, saved: dict | None) -> dict:
+    if config.lr_schedule == 'constant':
+        return {'schedule': 'constant', 'peak_lr': base_lr}
+    if (
+        saved
+        and saved.get('schedule') == 'cosine'
+        and not config.reset_data_stream
+        and (config.lr is None or config.lr == saved['peak_lr'])
+        and (config.min_lr is None or config.min_lr == saved['min_lr'])
+        and config.lr_warmup_steps == saved['warmup_steps']
+    ):
+        state = dict(saved)
+        if config.max_steps > state['end_step']:
+            state['end_step'] = config.max_steps
+        return state
+    min_lr = base_lr * 0.1 if config.min_lr is None else config.min_lr
+    if not 0.0 <= min_lr <= base_lr:
+        raise ValueError('min_lr must satisfy 0 <= min_lr <= lr')
+    return {
+        'schedule': 'cosine',
+        'start_step': start_step,
+        'end_step': config.max_steps,
+        'peak_lr': base_lr,
+        'min_lr': min_lr,
+        'warmup_steps': config.lr_warmup_steps,
+    }
+
+
+def _scheduled_lr(lr_state: dict, step: int) -> float:
+    if lr_state['schedule'] == 'constant':
+        return float(lr_state['peak_lr'])
+    peak_lr = float(lr_state['peak_lr'])
+    min_lr = float(lr_state['min_lr'])
+    warmup = int(lr_state['warmup_steps'])
+    total = max(1, int(lr_state['end_step']) - int(lr_state['start_step']))
+    progress = max(0, step - int(lr_state['start_step']))
+    if warmup > 0 and progress < warmup:
+        return peak_lr * (progress + 1) / warmup
+    decay_steps = max(1, total - warmup)
+    if decay_steps <= 1:
+        return peak_lr
+    decay_pos = min(decay_steps - 1, progress - warmup)
+    cosine = 0.5 * (1.0 + math.cos(math.pi * decay_pos / (decay_steps - 1)))
+    return min_lr + (peak_lr - min_lr) * cosine
 
 
 def _set_seed(seed: int) -> None:

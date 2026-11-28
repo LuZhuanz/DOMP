@@ -167,7 +167,7 @@ if torch is not None:
 
             loss = None
             if labels is not None:
-                loss = F.cross_entropy(logits, labels)
+                loss = F.cross_entropy(logits.float(), labels)
             return PolicyModelOutput(logits=logits, loss=loss)
 
         def encode_policy_features(self, input_ids, attention_mask, choice_positions, action_positions):

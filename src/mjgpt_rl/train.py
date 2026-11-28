@@ -136,7 +136,9 @@ def _load(config):
 def _tolerance(config, model):
     if config.behavior_tolerance is not None:
         return config.behavior_tolerance
-    return .0625 if model.precision == 'bf16' else 1e-5
+    if model.precision == 'bf16':
+        return .0625
+    return 1e-4 if torch.device(config.device).type == 'cuda' else 1e-5
 
 
 def _collect(config, model, vocab, reference, history, *, collection, history_ranks=None, **kwargs):

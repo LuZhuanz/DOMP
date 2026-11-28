@@ -155,12 +155,9 @@ def ppo_update(model, optimizer, records, collator, config, generator, *, value_
                 if not value_only and epoch_active and epoch_kl / epoch_active > config.target_kl:
                     stats['stopped_early'] = True
                     break
-            if not value_only or epoch + 1 == config.epochs:
-                stats.update(rollout_metrics(model, ordered, collator, eval_batch_size, config, deadline))
-            if not value_only and stats['old_current_kl'] > config.target_kl:
-                stats['stopped_early'] = True
             if stats['stopped_early']:
                 break
+        stats.update(rollout_metrics(model, ordered, collator, eval_batch_size, config, deadline))
     except (FloatingPointError, RuntimeError) as error:
         if 'part' in locals():
             error.add_note(f'optimizer_step={stats["optimizer_steps"]}, '

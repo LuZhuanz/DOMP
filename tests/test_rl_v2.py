@@ -67,6 +67,31 @@ class V2Tests(unittest.TestCase):
             with patch('torch.cuda.get_device_capability', return_value=capability):
                 self.assertEqual(resolve_precision('cuda', 'auto'), expected)
 
+    def test_cuda_fp32_tolerance_and_single_post_update_metrics_pass(self):
+        from types import SimpleNamespace
+        from mjgpt_rl import ppo, train as controller
+        model, _, collator = model_fixture()
+        for device, precision, override, expected in [
+            ('cpu', 'fp32', None, 1e-5),
+            ('cuda', 'fp32', None, 1e-4),
+            ('cuda', 'bf16', None, .0625),
+            ('cuda', 'fp32', 5e-5, 5e-5),
+        ]:
+            cfg = SimpleNamespace(device=device, behavior_tolerance=override)
+            self.assertEqual(controller._tolerance(cfg, SimpleNamespace(precision=precision)), expected)
+        rows = [record(4), record(5)]
+        for r in rows:
+            r.old_log_probs = r.reference_log_probs = np.log([.5, .5]).tolist()
+            r.target, r.advantage = .5, .25
+        cfg = PPOConfig(epochs=2, minibatch_size=2, microbatch_size=2)
+        with patch.object(ppo, 'rollout_metrics', wraps=ppo.rollout_metrics) as metrics:
+            stats = ppo.ppo_update(model, ppo.make_optimizer(model, cfg), rows, collator, cfg,
+                                   torch.Generator().manual_seed(3), eval_batch_size=4)
+        self.assertEqual(metrics.call_count, 1)
+        self.assertEqual(metrics.call_args.args[3], 4)
+        self.assertIn('critic_explained_variance', stats)
+        self.assertIn('ref_kl', stats)
+
     def test_balanced_grp_parallel_sampling_and_relocated_exclusions(self):
         from mjgpt_rl.grp_data import prepare_data
         with tempfile.TemporaryDirectory() as tmp:

@@ -179,6 +179,74 @@ class ResumeAndShuffleTests(unittest.TestCase):
                 train(TrainConfig(inputs=[], data_format='jsonl', output_dir=root))
             self.assertEqual(log.read_text(), 'existing progress\n')
 
+    def test_precision_resolution_for_p40_4090_and_cpu(self):
+        from mjgpt_training.train import _resolve_precision
+        self.assertEqual(_resolve_precision(torch.device('cpu'), 'auto'), 'fp32')
+        self.assertEqual(_resolve_precision(torch.device('cpu'), 'fp32'), 'fp32')
+        with self.assertRaisesRegex(ValueError, 'bf16 requires'):
+            _resolve_precision(torch.device('cpu'), 'bf16')
+        for capability, expected in [((6, 1), 'fp32'), ((8, 9), 'bf16')]:
+            with patch('torch.cuda.get_device_capability', return_value=capability):
+                self.assertEqual(_resolve_precision(torch.device('cuda'), 'auto'), expected)
+        with patch('torch.cuda.get_device_capability', return_value=(6, 1)):
+            with self.assertRaisesRegex(ValueError, 'bf16 requires'):
+                _resolve_precision(torch.device('cuda'), 'bf16')
+
+    def test_cosine_lr_schedule_and_exact_resume(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inputs = jsonl_inputs(root)
+            common = dict(
+                inputs=inputs, data_format='jsonl', model_size='debug', batch_size=2,
+                device='cpu', seed=43, log_every=1, lr=1e-3, lr_schedule='cosine',
+                min_lr=1e-4, lr_warmup_steps=2,
+            )
+            continuous = root / 'continuous'
+            partial = root / 'partial'
+            resumed = root / 'resumed'
+            train(TrainConfig(output_dir=continuous, max_steps=6, **common))
+            train(TrainConfig(output_dir=partial, max_steps=3, save_every=3, **common))
+            # Passing the same --lr on resume continues the saved cosine schedule seamlessly.
+            train(TrainConfig(output_dir=resumed, max_steps=6,
+                              resume_from=partial / 'checkpoints/step_3_model.pt', **common))
+            full_lrs = [json.loads(line)['learning_rate'] for line in (continuous / 'train.log.jsonl').read_text().splitlines()]
+            part_lrs = [json.loads(line)['learning_rate'] for line in (partial / 'train.log.jsonl').read_text().splitlines()]
+            res_lrs = [json.loads(line)['learning_rate'] for line in (resumed / 'train.log.jsonl').read_text().splitlines()]
+            self.assertAlmostEqual(full_lrs[0], 5e-4)
+            self.assertAlmostEqual(full_lrs[1], 1e-3)
+            self.assertAlmostEqual(full_lrs[-1], 1e-4)
+            self.assertEqual(part_lrs + res_lrs, full_lrs)
+            a = torch.load(continuous / 'model.pt', weights_only=True)
+            b = torch.load(resumed / 'model.pt', weights_only=True)
+            self.assertTrue(all(torch.equal(a[k], b[k]) for k in a))
+            # New stage from a checkpoint with an explicit new LR starts a fresh cosine curve.
+            new_stage = root / 'new_stage'
+            report = prepare_training(TrainConfig(
+                output_dir=new_stage, max_steps=8, resume_from=partial / 'checkpoints/step_3_model.pt',
+                **{**common, 'lr': 2e-4, 'min_lr': None, 'lr_warmup_steps': 0},
+            ))
+            self.assertEqual(report['lr_schedule']['start_step'], 3)
+            self.assertEqual(report['lr_schedule']['end_step'], 8)
+            self.assertAlmostEqual(report['lr_schedule']['peak_lr'], 2e-4)
+            self.assertAlmostEqual(report['lr_schedule']['min_lr'], 2e-5)
+
+    def test_cuda_auto_bf16_smoke(self):
+        if not torch.cuda.is_available() or torch.cuda.get_device_capability('cuda')[0] < 8:
+            self.skipTest('Ampere/Ada CUDA device required for bf16 smoke test')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / 'bf16-run'
+            result = train(TrainConfig(
+                inputs=jsonl_inputs(root), data_format='jsonl', output_dir=out,
+                model_size='debug', batch_size=2, max_steps=2, device='cuda',
+                precision='auto', lr=1e-4, lr_schedule='cosine', log_every=1,
+            ))
+            self.assertEqual(result.steps, 2)
+            self.assertTrue(torch.isfinite(torch.tensor(result.final_loss)))
+            rows = [json.loads(line) for line in (out / 'train.log.jsonl').read_text().splitlines()]
+            self.assertEqual(rows[-1]['precision'], 'bf16')
+            self.assertAlmostEqual(rows[-1]['learning_rate'], 1e-5)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -40,10 +40,18 @@ def main(argv: list[str] | None = None) -> None:
     train_p.add_argument("--batch-size", type=int, default=4)
     train_p.add_argument("--max-steps", type=int, default=20)
     train_p.add_argument("--lr", type=float, default=None, help="Fresh run: 3e-4; resume: inherit optimizer LR")
+    train_p.add_argument("--lr-schedule", choices=["constant", "cosine"], default="constant",
+                         help="Learning rate schedule (constant or cosine decay)")
+    train_p.add_argument("--min-lr", type=float, default=None,
+                         help="Minimum learning rate for cosine decay (default: 0.1 * lr)")
+    train_p.add_argument("--lr-warmup-steps", type=int, default=0,
+                         help="Linear warmup steps at the start of cosine schedule")
     train_p.add_argument("--weight-decay", type=float, default=0.1)
     train_p.add_argument("--grad-clip", type=float, default=1.0)
     train_p.add_argument("--num-workers", type=int, default=0)
     train_p.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
+    train_p.add_argument("--precision", choices=["auto", "fp32", "bf16"], default="fp32",
+                         help="Numeric precision (auto: bf16+TF32 on Ampere/Ada+, fp32 on Pascal/CPU)")
     train_p.add_argument("--seed", type=int, default=42)
     train_p.add_argument("--log-every", type=int, default=1)
     train_p.add_argument("--limit-files", type=int, default=None)
@@ -101,10 +109,14 @@ def main(argv: list[str] | None = None) -> None:
             batch_size=args.batch_size,
             max_steps=args.max_steps,
             lr=args.lr,
+            lr_schedule=args.lr_schedule,
+            min_lr=args.min_lr,
+            lr_warmup_steps=args.lr_warmup_steps,
             weight_decay=args.weight_decay,
             grad_clip=args.grad_clip,
             num_workers=args.num_workers,
             device=args.device,
+            precision=args.precision,
             seed=args.seed,
             log_every=args.log_every,
             limit_files=args.limit_files,
