@@ -16,6 +16,7 @@ import torch
 from mjgpt_inference.prediction import Prediction
 from mjgpt_training.collator import PolicyCollator
 from .checkpoint import load_policy, write_json
+from .grp import RANK_REWARDS
 from .model import autocast, critic_inputs, model_inputs
 from .trajectory import Decision, Episode, assign_round_rewards
 
@@ -260,7 +261,8 @@ def offline_values(model, reference, records, collator, batch_size, tolerance):
 
 
 def collect_fast(model, vocab, reference, history, *, config, opponents, output_dir, rollout_id,
-                 policy_version, grp=None, deadline=None, seed=43, history_ranks=None, tolerance=1e-5):
+                 policy_version, grp=None, deadline=None, seed=43, history_ranks=None, tolerance=1e-5,
+                 rank_rewards=RANK_REWARDS):
     from .evaluate import summarize_results
     from .report import render_rollout
     output_dir.mkdir(parents=True)
@@ -325,7 +327,7 @@ def collect_fast(model, vocab, reference, history, *, config, opponents, output_
                 results.append(row)
                 for episode in played:
                     episode.policy_version = policy_version
-                    assign_round_rewards(episode, starts, grp)
+                    assign_round_rewards(episode, starts, grp, rank_rewards=rank_rewards)
                     episodes.append(episode)
                     decisions += len(episode.decisions)
                     metrics[episode.opponent].append(dict(row, challenger_seat=episode.seat))

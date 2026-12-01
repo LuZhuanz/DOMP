@@ -4,6 +4,7 @@ import copy
 from dataclasses import asdict, dataclass, field
 import importlib.util
 import json
+import math
 from pathlib import Path
 import random
 import shutil
@@ -18,7 +19,7 @@ from .checkpoint import (load_actor, load_sft, resolve_checkpoint, restore_check
                          retain_checkpoints, save_checkpoint, write_json)
 from .collector import CollectionConfig, collect_rollout
 from .evaluate import evaluate_checkpoint, paired_bootstrap, summarize_evaluation
-from .grp import load_grp
+from .grp import RANK_REWARDS, load_grp
 from .fast_collector import collect_fast, OpponentConfig
 from .sft_aux import AuxConfig, AuxiliaryStream
 from .model import CriticConfig, autocast, model_inputs, resolve_precision
@@ -36,6 +37,7 @@ class EvaluationConfig:
     development_seed_start: int = 2000000
     confirmation_seed_start: int = 3000000
     confirmation_seed_count: int = 200
+    selection_metric: str = 'combined'
 
 
 @dataclass
@@ -45,6 +47,7 @@ class RLConfig:
     sft_step: int | None = None
     grp_checkpoint: str | None = None
     reward_mode: str = 'grp'
+    rank_rewards: list[float] | None = None
     device: str = 'cpu'
     seed: int = 43
     precision: str = "auto"
@@ -80,6 +83,13 @@ class RLConfig:
         config = cls(**value)
         if config.reward_mode not in ('grp', 'terminal'):
             raise ValueError('reward_mode must be grp or terminal')
+        if config.rank_rewards is not None:
+            rewards = [float(x) for x in config.rank_rewards]
+            if len(rewards) != 4 or not all(math.isfinite(x) for x in rewards) or not (rewards[0] > rewards[1] > rewards[2] > rewards[3]):
+                raise ValueError('rank_rewards must be 4 strictly decreasing finite numbers')
+            config.rank_rewards = rewards
+        if config.evaluation.selection_metric not in ('combined', 'sft', 'sft_reward'):
+            raise ValueError('selection_metric must be combined, sft, or sft_reward')
         if config.reward_mode == 'grp' and not config.grp_checkpoint:
             raise ValueError('GRP mode requires a trained grp_checkpoint')
         if config.gamma != 1.:
@@ -141,11 +151,27 @@ def _tolerance(config, model):
     return 1e-4 if torch.device(config.device).type == 'cuda' else 1e-5
 
 
+def _rank_rewards(config):
+    return tuple(config.rank_rewards) if config.rank_rewards is not None else RANK_REWARDS
+
+
+def _selection(summary, metric, rank_rewards, number):
+    if metric == 'combined':
+        return [summary['average_rank'], -summary['average_net_score'], number], summary['average_rank']
+    sft = summary['opponents']['sft']
+    if metric == 'sft':
+        return [sft['average_rank'], -sft['average_net_score'], number], sft['average_rank']
+    expected = float(sum(rate * weight for rate, weight in zip(sft['rank_rates'], rank_rewards)))
+    return [-expected, sft['average_rank'], -sft['average_net_score'], number], sft['average_rank']
+
+
 def _collect(config, model, vocab, reference, history, *, collection, history_ranks=None, **kwargs):
+    rank_rewards = _rank_rewards(config)
     if collection.env_workers:
         return collect_fast(model, vocab, reference, history, config=collection, opponents=config.opponents,
-                            seed=config.seed, history_ranks=history_ranks, tolerance=_tolerance(config, model), **kwargs)
-    return collect_rollout(model, vocab, reference, history, config=collection, **kwargs)
+                            seed=config.seed, history_ranks=history_ranks, tolerance=_tolerance(config, model),
+                            rank_rewards=rank_rewards, **kwargs)
+    return collect_rollout(model, vocab, reference, history, config=collection, rank_rewards=rank_rewards, **kwargs)
 
 
 def prepare(config, *, probe_games=0):
@@ -381,13 +407,19 @@ def _train(config, *, resume=False):
                     replay_limit=config.collection.keep_replays, collection=config.collection, precision=model.precision,
                     completed_rows=completed_rows)
 
+    rank_rewards = _rank_rewards(config)
+    selection_metric = config.evaluation.selection_metric
     fast_seeds = seeds[:config.evaluation.fast_seed_count]
     fast_seed_set = set(fast_seeds)
 
     def record_fast_evaluation(row, label, fast_rows):
         old = root / 'evaluation' / state['fast_best_label'] / 'results.json'
         previous = [r for r in json.loads(old.read_text()) if r['seed'] in fast_seed_set]
-        comparison = paired_bootstrap(fast_rows, previous)
+        if selection_metric == 'combined':
+            comparison = paired_bootstrap(fast_rows, previous)
+        else:
+            comparison = paired_bootstrap([r for r in fast_rows if r['opponent'] == 'sft'],
+                                          [r for r in previous if r['opponent'] == 'sft'])
         row['fast_evaluation'] = dict(summarize_evaluation(fast_rows), paired_vs_fast_best=comparison)
         if comparison['confirmed_improvement']:
             state['fast_best_label'] = label
@@ -402,12 +434,13 @@ def _train(config, *, resume=False):
                        elapsed_seconds=previous_elapsed + time.monotonic() - session_start))
             return None
         state['fast_best_label'] = 'baseline'
-        state['best_key'] = [baseline['average_rank'], -baseline['average_net_score'], 0]
+        state['best_key'], _ = _selection(baseline, selection_metric, rank_rewards, 0)
         _append(root, dict(round=0, evaluation=baseline, stage='baseline'))
         state['elapsed_seconds'] = time.monotonic() - session_start
         save_checkpoint(root, model, vocab, optimizer, state, asdict(config), generator, best=True)
     baseline_rows = json.loads((root / 'evaluation' / 'baseline' / 'results.json').read_text())
-    baseline_rank = json.loads((root / 'evaluation' / 'baseline' / 'evaluation.json').read_text())['average_rank']
+    baseline_summary = json.loads((root / 'evaluation' / 'baseline' / 'evaluation.json').read_text())
+    _, baseline_rank = _selection(baseline_summary, selection_metric, rank_rewards, 0)
     try:
         while config.rounds is None or state['completed_rounds'] < config.rounds:
             if deadline is not None and time.monotonic() >= deadline:
@@ -481,13 +514,18 @@ def _train(config, *, resume=False):
                 if fast and not fast_rows:
                     record_fast_evaluation(row, label, [r for r in rows if r['seed'] in fast_seed_set])
                 metrics['paired_vs_sft'] = paired_bootstrap(rows, baseline_rows)
+                metrics['paired_opponents'] = {
+                    kind: paired_bootstrap([r for r in rows if r['opponent'] == kind],
+                                           [r for r in baseline_rows if r['opponent'] == kind])
+                    for kind in ('heuristic', 'sft')
+                }
                 row['evaluation'] = metrics
-                key = [metrics['average_rank'], -metrics['average_net_score'], number]
+                key, eval_rank = _selection(metrics, selection_metric, rank_rewards, number)
                 best = key < state['best_key']
                 if best:
                     state['best_key'] = key
-                state['last_full_rank'] = metrics['average_rank']
-                state['regressions'] = state['regressions'] + 1 if metrics['average_rank'] >= baseline_rank + .1 else 0
+                state['last_full_rank'] = eval_rank
+                state['regressions'] = state['regressions'] + 1 if eval_rank >= baseline_rank + .1 else 0
             milestone = fast and stage == 'ppo' and number % schedule.milestone_every_rounds == 0
             archive = best or (milestone and state.get('last_full_rank', baseline_rank) <= baseline_rank)
             if archive:

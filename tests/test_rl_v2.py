@@ -431,6 +431,49 @@ class V2Tests(unittest.TestCase):
             for x, y in zip(left.parameters(), right.parameters()):
                 self.assertTrue(torch.equal(x, y))
 
+    def test_custom_rank_rewards_and_sft_selection(self):
+        from mjgpt_rl.grp import GlobalRewardPredictor, TENHOU_7D_REWARDS
+        from mjgpt_rl.train import _selection
+        from mjgpt_rl.trajectory import assign_round_rewards
+
+        grp = GlobalRewardPredictor(hidden_size=16, num_layers=1).eval()
+        starts = [(0, dict(bakaze='E', kyoku=1, honba=0, kyotaku=0, scores=[25000]*4)),
+                  (10, dict(bakaze='S', kyoku=1, honba=1, kyotaku=0, scores=[32000, 26000, 24000, 18000]))]
+        decisions = [record(), record()]
+        decisions[0].event_index, decisions[1].event_index = 2, 12
+        ep = Episode('g1', 1, 0, 0, 'sft', decisions, rank=4, score=12000)
+        assign_round_rewards(ep, starts, grp, rank_rewards=TENHOU_7D_REWARDS)
+        values = ep.reward_details['values']
+        self.assertAlmostEqual(sum(d.reward for d in decisions), TENHOU_7D_REWARDS[3] - values[0], places=6)
+        self.assertEqual(ep.reward_details['terminal_reward'], -1.0)
+
+        baseline = dict(average_rank=2.17, average_net_score=5000.0,
+                        opponents=dict(heuristic=dict(average_rank=1.84, average_net_score=10000.0, rank_rates=[.45, .30, .20, .05]),
+                                       sft=dict(average_rank=2.50, average_net_score=0.0, rank_rates=[.25, .25, .25, .25])))
+        drifted = dict(average_rank=2.12, average_net_score=5800.0,
+                       opponents=dict(heuristic=dict(average_rank=1.72, average_net_score=11400.0, rank_rates=[.53, .26, .16, .05]),
+                                      sft=dict(average_rank=2.52, average_net_score=200.0, rank_rates=[.275, .20, .255, .27])))
+        balanced = dict(average_rank=2.13, average_net_score=5000.0,
+                        opponents=dict(heuristic=dict(average_rank=1.83, average_net_score=9600.0, rank_rates=[.42, .36, .20, .02]),
+                                       sft=dict(average_rank=2.43, average_net_score=450.0, rank_rates=[.26, .273, .242, .225])))
+        base_key, base_rank = _selection(baseline, 'sft_reward', TENHOU_7D_REWARDS, 0)
+        drift_key, drift_rank = _selection(drifted, 'sft_reward', TENHOU_7D_REWARDS, 24)
+        bal_key, bal_rank = _selection(balanced, 'sft_reward', TENHOU_7D_REWARDS, 4)
+        self.assertEqual(base_rank, 2.50)
+        self.assertEqual(drift_rank, 2.52)
+        self.assertEqual(bal_rank, 2.43)
+        self.assertFalse(drift_key < base_key)
+        self.assertTrue(bal_key < base_key)
+
+        cfg_path = Path(__file__).parents[1] / 'configs' / 'rl.v2.p40.615k.v21.json'
+        cfg = RLConfig.from_dict(json.loads(cfg_path.read_text()))
+        self.assertEqual(cfg.evaluation.selection_metric, 'sft_reward')
+        self.assertEqual(cfg.rank_rewards, [2 / 3, 1 / 3, 0.0, -1.0])
+        bad = json.loads(cfg_path.read_text())
+        bad['rank_rewards'] = [1.0, 1.0, 0.0, -1.0]
+        with self.assertRaises(ValueError):
+            RLConfig.from_dict(bad)
+
 
 if __name__ == '__main__':
     unittest.main()

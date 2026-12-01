@@ -58,24 +58,24 @@ class Episode:
         return cls(**{**value, 'decisions': [Decision(**d) for d in value['decisions']]})
 
 
-def assign_rewards(episode, events, grp=None):
+def assign_rewards(episode, events, grp=None, rank_rewards=RANK_REWARDS):
     starts = [(i, e) for i, e in enumerate(events) if e['type'] == 'start_kyoku']
-    assign_round_rewards(episode, starts, grp)
+    assign_round_rewards(episode, starts, grp, rank_rewards=rank_rewards)
 
 
-def assign_round_rewards(episode, starts, grp=None):
+def assign_round_rewards(episode, starts, grp=None, rank_rewards=RANK_REWARDS):
     records = episode.decisions
     if not records:
         return
     for record in records:
         record.reward = 0.
         record.terminated = False
-    terminal_reward = RANK_REWARDS[episode.rank - 1]
+    terminal_reward = float(rank_rewards[episode.rank - 1])
     if grp is None:
         records[-1].reward = terminal_reward
     else:
         rewards, probabilities, values = grp.rewards([round_feature(e) for _, e in starts],
-                                                    episode.seat, episode.rank)
+                                                    episode.seat, episode.rank, rank_rewards=rank_rewards)
         # Reward boundaries belong to the transition after the last preceding decision.
         # Before the first learner action, retain accumulated rewards on its first transition.
         boundaries = [i for i, _ in starts[1:]] + [float('inf')]

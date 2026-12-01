@@ -1,0 +1,83 @@
+{
+  "sft_run": "/data/DOMP/out/train/base_p6000_30m_from_380k",
+  "sft_step": null,
+  "grp_checkpoint": "/data/DOMP/out/rl/grp-model-50k/best.pt",
+  "output_dir": "/data/DOMP/out/rl/v21_base_615k_p40",
+  "reward_mode": "grp",
+  "rank_rewards": [0.6666666666666666, 0.3333333333333333, 0.0, -1.0],
+  "device": "cuda",
+  "precision": "fp32",
+  "behavior_tolerance": 0.0001,
+  "seed": 43,
+  "max_rounds": null,
+  "wall_seconds": null,
+  "gamma": 1.0,
+  "gae_lambda": 0.95,
+  "critic": {
+    "mode": "detached_privileged",
+    "oracle_dim": 288,
+    "oracle_hidden": 256,
+    "mlp_hidden": 512,
+    "warmup_epochs": 4,
+    "warmup_lr": 0.001,
+    "warmup_min_games": 128
+  },
+  "opponents": {
+    "selfplay_4seat_ratio": 0.35,
+    "sft_ratio": 0.45,
+    "history_ratio": 0.2,
+    "non_selfplay_learner_seats": 2,
+    "history_pool_size": 10,
+    "pfsp_power": 2.0
+  },
+  "collection": {
+    "min_games": 128,
+    "min_decisions": 52000,
+    "max_games": 512,
+    "env_workers": 4,
+    "envs_per_worker": 16,
+    "inference_batch": 64,
+    "offline_batch": 96,
+    "max_seconds": 7200.0,
+    "keep_replays": 8
+  },
+  "ppo": {
+    "epochs": 2,
+    "minibatch_size": 128,
+    "microbatch_size": 16,
+    "policy_lr": 0.000004,
+    "critic_lr": 0.0003,
+    "weight_decay": 0.01,
+    "clip_epsilon": 0.2,
+    "value_weight": 0.5,
+    "reference_weight": 0.02,
+    "adaptive_ref_kl": false,
+    "ref_kl_low": 0.015,
+    "ref_kl_high": 0.15,
+    "entropy_weight": 0.003,
+    "max_grad_norm": 1.0,
+    "target_kl": 0.02
+  },
+  "sft_aux": {
+    "enabled": true,
+    "inputs": [
+      "/data/DOMP/out/train/base_all_years_unthrottled/training_files.txt"
+    ],
+    "exclude_manifest": "/data/DOMP/out/train/base_all_years_unthrottled/validation_files.txt",
+    "weight": 0.05,
+    "batch_size": 8,
+    "every_optimizer_steps": 2,
+    "shuffle_buffer_size": 2048
+  },
+  "evaluation": {
+    "fast_every_rounds": 4,
+    "fast_seed_count": 25,
+    "full_every_rounds": 12,
+    "full_seed_count": 100,
+    "milestone_every_rounds": 8,
+    "development_seed_start": 2000000,
+    "confirmation_seed_start": 3000000,
+    "confirmation_seed_count": 200,
+    "selection_metric": "sft_reward"
+  }
+}

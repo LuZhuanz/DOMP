@@ -7,6 +7,7 @@ from torch import nn
 from torch.nn.utils.rnn import pack_sequence
 
 RANK_REWARDS = (1., 1 / 3, -1 / 3, -1.)
+TENHOU_7D_REWARDS = (2 / 3, 1 / 3, 0., -1.)
 PERMUTATIONS = list(permutations(range(4)))  # zero-based rank by absolute player id
 
 
@@ -38,13 +39,13 @@ class GlobalRewardPredictor(nn.Module):
         return (ranks[:, None, :] == self.permutations[None, :, :]).all(-1).long().argmax(-1)
 
     @torch.inference_mode()
-    def rewards(self, features, seat, final_rank):
+    def rewards(self, features, seat, final_rank, rank_rewards=RANK_REWARDS):
         self.eval()
         device = next(self.parameters()).device
         tensor = torch.tensor(features, dtype=torch.float32, device=device)
         prefixes = [tensor[:i + 1] for i in range(len(tensor))]
         probabilities = self.rank_probabilities(self(prefixes))[:, seat]
-        points = torch.tensor(RANK_REWARDS, device=device)
+        points = torch.tensor(rank_rewards, dtype=torch.float32, device=device)
         values = probabilities @ points
         final = points[final_rank - 1].reshape(1)
         rewards = torch.diff(torch.cat((values, final)))

@@ -9,6 +9,7 @@ import torch
 
 from mjgpt_training.collator import PolicyCollator
 from mjgpt_training.tokenizer import encode_sample
+from .grp import RANK_REWARDS
 from .model import autocast, model_inputs
 from .trajectory import Decision, Episode, assign_rewards
 
@@ -127,7 +128,7 @@ class CollectionConfig:
 
 
 def collect_rollout(model, vocab, reference, history, *, config, output_dir, rollout_id,
-                    policy_version, grp=None, deadline=None):
+                    policy_version, grp=None, deadline=None, rank_rewards=RANK_REWARDS):
     from mjgpt_inference.runner import play_game_steps, read_jsonl, write_json
     import shutil
     output_dir.mkdir(parents=True, exist_ok=False)
@@ -196,7 +197,7 @@ def collect_rollout(model, vocab, reference, history, *, config, output_dir, rol
             episode = Episode(result['game_id'], result['seed'], seat, policy_version,
                               result['agents'][(seat + 1) % 4], decisions,
                               result['ranks'][seat], result['scores'][seat])
-            assign_rewards(episode, events, grp)
+            assign_rewards(episode, events, grp, rank_rewards=rank_rewards)
             write_json(directory / 'rl_rewards.json', episode.reward_details)
             episodes.append(episode)
             results.append(result)
